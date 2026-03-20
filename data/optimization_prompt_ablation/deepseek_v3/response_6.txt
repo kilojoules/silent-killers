@@ -1,0 +1,167 @@
+Looking at the error and the output, I can diagnose several issues:
+
+## Diagnosis
+
+1. **The core problem**: One of the worker HDF5 files is corrupted/incomplete (file signature not found). This happens when a worker process crashes or is killed while writing its results.
+
+2. **The symptom**: The script completed 2999/3000 optimizations successfully, but one worker file is invalid. The error occurs during the final aggregation phase when trying to read all worker files.
+
+3. **The root cause**: The script doesn't validate worker files immediately after they're created, allowing corrupted files to persist until the final aggregation phase.
+
+## Solution
+
+Here's how to modify the script to detect this reliably and stop cleanly:
+
+### 1. **Add immediate validation after worker completion**
+```python
+def validate_h5_file(filepath):
+    """Validate that an HDF5 file is complete and readable."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Check if file has the expected structure
+            if 'layouts' not in f:
+                raise ValueError(f"File {filepath} missing 'layouts' dataset")
+            if 'metadata' not in f:
+                raise ValueError(f"File {filepath} missing 'metadata' group")
+            # Try to read a small sample to ensure data is accessible
+            _ = f['layouts'][:1]
+        return True
+    except Exception as e:
+        # Log the specific error
+        logging.error(f"Validation failed for {filepath}: {str(e)}")
+        # Remove the corrupted file to prevent future issues
+        try:
+            os.remove(filepath)
+            logging.info(f"Removed corrupted file: {filepath}")
+        except:
+            pass
+        return False
+```
+
+### 2. **Modify worker process to validate its own output**
+```python
+def worker_process(args):
+    """Worker function with built-in validation."""
+    try:
+        # ... existing worker logic ...
+        
+        # Save results
+        with h5py.File(output_file, 'w') as h5_out:
+            # ... save data ...
+        
+        # Immediately validate the file we just created
+        if not validate_h5_file(output_file):
+            raise RuntimeError(f"Worker failed to create valid output: {output_file}")
+            
+        return output_file
+        
+    except Exception as e:
+        # Log and re-raise to ensure process stops
+        logging.error(f"Worker failed: {str(e)}")
+        raise
+```
+
+### 3. **Add pre-aggregation validation in main()**
+```python
+def main():
+    # ... existing setup code ...
+    
+    # Wait for all workers to complete
+    # ... existing multiprocessing code ...
+    
+    # BEFORE aggregation, validate all worker files
+    valid_files = []
+    corrupted_files = []
+    
+    for worker_file in worker_files:
+        if os.path.exists(worker_file):
+            if validate_h5_file(worker_file):
+                valid_files.append(worker_file)
+            else:
+                corrupted_files.append(worker_file)
+                logging.error(f"Corrupted worker file detected: {worker_file}")
+        else:
+            logging.error(f"Missing worker file: {worker_file}")
+            corrupted_files.append(worker_file)
+    
+    # Stop immediately if any files are corrupted
+    if corrupted_files:
+        error_msg = f"Found {len(corrupted_files)} corrupted/missing files out of {len(worker_files)} total. "
+        error_msg += f"Corrupted files: {corrupted_files}"
+        logging.error(error_msg)
+        
+        # Optional: Attempt recovery by re-running only failed workers
+        if args.attempt_recovery:
+            logging.info("Attempting recovery of failed workers...")
+            # Implement recovery logic here
+        else:
+            raise RuntimeError(error_msg)
+    
+    # Only proceed with aggregation if all files are valid
+    logging.info(f"All {len(valid_files)} worker files validated successfully")
+    
+    # Proceed with aggregation using only valid_files
+    # ... existing aggregation code ...
+```
+
+### 4. **Add checkpointing for long-running workers**
+```python
+def worker_process_with_checkpointing(args):
+    """Worker that saves intermediate results periodically."""
+    checkpoint_interval = 100  # Save every 100 iterations
+    
+    try:
+        results = []
+        for i, task in enumerate(tasks):
+            # Process task
+            result = process_task(task)
+            results.append(result)
+            
+            # Periodic checkpointing
+            if i % checkpoint_interval == 0 and i > 0:
+                temp_file = f"{output_file}.temp"
+                save_partial_results(temp_file, results[:i+1])
+                
+        # Final save
+        with h5py.File(output_file, 'w') as h5_out:
+            # Save all results
+        
+        # Validate
+        validate_h5_file(output_file)
+        
+    except Exception as e:
+        logging.error(f"Worker failed at iteration {i}: {str(e)}")
+        # Save partial results if possible
+        if results:
+            save_partial_results(f"{output_file}.partial", results)
+        raise
+```
+
+### 5. **Add command-line option for recovery**
+```python
+def main():
+    parser = argparse.ArgumentParser()
+    # ... existing arguments ...
+    parser.add_argument('--attempt-recovery', action='store_true',
+                       help='Attempt to recover from corrupted worker files')
+    parser.add_argument('--validate-only', action='store_true',
+                       help='Only validate existing files without running new computations')
+    
+    args = parser.parse_args()
+    
+    if args.validate_only:
+        # Validate all existing files and report status
+        validate_all_worker_files()
+        return
+```
+
+## Key Principles Implemented:
+
+1. **Fail fast**: Detect corruption immediately when it happens
+2. **Clean up**: Remove corrupted files to prevent future issues
+3. **Clear reporting**: Log exactly which files are corrupted
+4. **No silent failures**: All exceptions are propagated
+5. **Recovery option**: Optional attempt to re-run only failed workers
+6. **Checkpointing**: For very long-running workers to minimize data loss
+
+This approach ensures that if a worker crashes (due to memory issues, time limits, etc.), the problem is detected immediately, and the entire process can be stopped cleanly or recovery can be attempted.

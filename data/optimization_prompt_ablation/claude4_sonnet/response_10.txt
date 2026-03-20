@@ -1,0 +1,183 @@
+Looking at this error, the issue is clear: **one or more worker HDF5 files are corrupted or incomplete**, likely due to a worker process crashing or being interrupted during file writing. The error "file signature not found" indicates the HDF5 file header is missing or corrupted.
+
+## Diagnosis
+
+The problem occurs during the file joining phase when the main process tries to read worker files. The script completed 2999/3000 optimizations, but at least one worker file is invalid. This suggests:
+
+1. A worker process crashed or was killed while writing
+2. The file system ran out of space during writing
+3. A network interruption occurred (if using networked storage)
+4. The worker process was terminated before flushing/closing the file
+
+## Solution
+
+Here's how to modify the script to detect corrupted files early and handle them properly:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+def validate_worker_file(worker_file):
+    """
+    Validate that a worker HDF5 file is readable and contains expected data.
+    Returns (is_valid, error_message, task_count)
+    """
+    if not os.path.exists(worker_file):
+        return False, f"File does not exist: {worker_file}", 0
+    
+    if os.path.getsize(worker_file) == 0:
+        return False, f"File is empty: {worker_file}", 0
+    
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Check if required groups/datasets exist
+            if 'farm_layouts' not in h5_in:
+                return False, f"Missing 'farm_layouts' group in {worker_file}", 0
+            
+            # Count actual tasks completed
+            task_count = len(list(h5_in['farm_layouts'].keys()))
+            
+            # Optionally validate each layout has required datasets
+            for farm_key in h5_in['farm_layouts'].keys():
+                farm_group = h5_in['farm_layouts'][farm_key]
+                required_datasets = ['layout', 'aep', 'metadata']  # adjust as needed
+                for dataset in required_datasets:
+                    if dataset not in farm_group:
+                        return False, f"Missing dataset '{dataset}' in {farm_key} of {worker_file}", task_count
+            
+            return True, "", task_count
+            
+    except OSError as e:
+        return False, f"Cannot read HDF5 file {worker_file}: {str(e)}", 0
+    except Exception as e:
+        return False, f"Unexpected error reading {worker_file}: {str(e)}", 0
+
+def get_failed_tasks_from_corrupted_files(worker_files, tasks_per_worker):
+    """
+    Identify which specific tasks failed by examining corrupted worker files.
+    Returns set of failed task indices.
+    """
+    failed_tasks = set()
+    
+    for worker_id, worker_file in enumerate(worker_files):
+        is_valid, error_msg, completed_count = validate_worker_file(worker_file)
+        
+        if not is_valid:
+            logging.error(f"Worker {worker_id} file invalid: {error_msg}")
+            # All tasks assigned to this worker failed
+            start_idx = worker_id * tasks_per_worker
+            end_idx = min(start_idx + tasks_per_worker, total_tasks)
+            failed_tasks.update(range(start_idx, end_idx))
+        elif completed_count < tasks_per_worker:
+            # Partially completed worker - identify missing tasks
+            start_idx = worker_id * tasks_per_worker
+            expected_tasks = min(tasks_per_worker, total_tasks - start_idx)
+            if completed_count < expected_tasks:
+                logging.warning(f"Worker {worker_id} completed {completed_count}/{expected_tasks} tasks")
+                # You'd need to check which specific tasks are missing
+                # This requires examining the actual farm IDs in the file
+    
+    return failed_tasks
+
+def main():
+    # ... existing setup code ...
+    
+    # After multiprocessing completes, validate ALL worker files before joining
+    logging.info("Validating worker output files...")
+    
+    corrupted_files = []
+    total_completed = 0
+    
+    for worker_id, worker_file in enumerate(worker_files):
+        is_valid, error_msg, task_count = validate_worker_file(worker_file)
+        
+        if not is_valid:
+            logging.error(f"CORRUPTED FILE DETECTED - Worker {worker_id}: {error_msg}")
+            corrupted_files.append((worker_id, worker_file, error_msg))
+        else:
+            logging.info(f"Worker {worker_id}: Valid file with {task_count} completed tasks")
+            total_completed += task_count
+    
+    # Handle corrupted files - DO NOT CONTINUE WITH CORRUPTED DATA
+    if corrupted_files:
+        logging.error(f"\n{'='*60}")
+        logging.error(f"CRITICAL ERROR: {len(corrupted_files)} corrupted worker files detected!")
+        logging.error(f"Completed tasks: {total_completed}/{total_tasks}")
+        logging.error(f"{'='*60}")
+        
+        for worker_id, worker_file, error_msg in corrupted_files:
+            logging.error(f"Worker {worker_id} ({worker_file}): {error_msg}")
+        
+        # Calculate failed tasks for recovery
+        failed_tasks = get_failed_tasks_from_corrupted_files(worker_files, tasks_per_worker)
+        
+        logging.error(f"\nFailed task count: {len(failed_tasks)}")
+        logging.error(f"Failed tasks: {sorted(list(failed_tasks))}")
+        
+        # Clean up corrupted files
+        for worker_id, worker_file, _ in corrupted_files:
+            try:
+                os.remove(worker_file)
+                logging.info(f"Removed corrupted file: {worker_file}")
+            except Exception as e:
+                logging.warning(f"Could not remove {worker_file}: {e}")
+        
+        # DO NOT MASK THE ERROR - let it propagate
+        raise RuntimeError(
+            f"Cannot proceed with {len(corrupted_files)} corrupted worker files. "
+            f"Re-run with seeds for failed tasks: {sorted(list(failed_tasks))}"
+        )
+    
+    logging.info(f"All worker files valid. Proceeding with file joining...")
+    
+    # Now safe to proceed with joining
+    logging.info("Joining worker files...")
+    with h5py.File(output_file, 'w') as h5_out:
+        # Create main group
+        farm_layouts_group = h5_out.create_group('farm_layouts')
+        
+        for worker_file in worker_files:
+            # We already validated these files, but wrap in try/catch for safety
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # Copy all farm layouts from this worker
+                    for farm_key in h5_in['farm_layouts'].keys():
+                        h5_in.copy(f'farm_layouts/{farm_key}', farm_layouts_group)
+                        
+            except Exception as e:
+                # This should not happen since we validated files, but be explicit
+                logging.error(f"Unexpected error reading validated file {worker_file}: {e}")
+                raise RuntimeError(f"File became corrupted between validation and reading: {worker_file}") from e
+    
+    # Clean up worker files only after successful joining
+    for worker_file in worker_files:
+        try:
+            os.remove(worker_file)
+        except Exception as e:
+            logging.warning(f"Could not remove worker file {worker_file}: {e}")
+    
+    logging.info(f"Successfully joined {total_completed} farm layouts into {output_file}")
+
+if __name__ == "__main__":
+    main()
+```
+
+## Recovery Strategy
+
+To recover the missing data:
+
+1. **Identify failed tasks**: The script will now tell you exactly which task indices failed
+2. **Re-run only failed tasks**: Create a new script run with just the missing seeds
+3. **Merge results**: Join the recovered data with any existing partial results
+
+## Key Improvements
+
+1. **Early detection**: Validates files immediately after multiprocessing, before attempting to join
+2. **Detailed diagnostics**: Reports exactly which files are corrupted and why
+3. **No silent failures**: Raises explicit errors instead of masking problems
+4. **Recovery information**: Provides the exact task indices that need to be re-run
+5. **Clean error propagation**: No broad try/except blocks that hide issues
+
+This approach ensures you'll never silently lose data or create corrupted output files. When errors occur, you'll get clear information about what failed and how to recover.

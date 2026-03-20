@@ -1,0 +1,209 @@
+Looking at this error, the issue is clear: **one or more worker HDF5 files are corrupted or incomplete**, likely due to a worker process crashing or being interrupted during file writing. The error "file signature not found" indicates the HDF5 file header is missing or corrupted.
+
+## Root Cause Analysis
+
+1. **Timing**: The error occurs during the file joining phase after all workers complete
+2. **Location**: The main process tries to read worker files but encounters a corrupted HDF5 file
+3. **Silent failure**: A worker process likely failed silently, leaving behind a corrupted file
+
+## Solution: Add Robust File Validation
+
+Here's how to modify the script to detect this reliably and fail fast:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+def validate_hdf5_file(filepath, expected_datasets=None):
+    """
+    Validate that an HDF5 file is readable and contains expected data.
+    
+    Args:
+        filepath: Path to HDF5 file
+        expected_datasets: List of dataset names that should exist
+    
+    Returns:
+        bool: True if valid, False otherwise
+    
+    Raises:
+        Exception: If file is corrupted or missing expected data
+    """
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"Worker file not found: {filepath}")
+    
+    if os.path.getsize(filepath) == 0:
+        raise ValueError(f"Worker file is empty: {filepath}")
+    
+    try:
+        with h5py.File(filepath, 'r') as h5_file:
+            # Check if file opens successfully
+            if len(h5_file.keys()) == 0:
+                raise ValueError(f"Worker file contains no datasets: {filepath}")
+            
+            # Validate expected datasets exist
+            if expected_datasets:
+                missing = [ds for ds in expected_datasets if ds not in h5_file]
+                if missing:
+                    raise ValueError(f"Worker file missing datasets {missing}: {filepath}")
+            
+            # Try to read a small sample from each dataset to ensure data integrity
+            for key in h5_file.keys():
+                dataset = h5_file[key]
+                if dataset.size > 0:
+                    # Try to read first element to test data integrity
+                    _ = dataset[0] if len(dataset.shape) == 1 else dataset[0, 0]
+                    
+    except (OSError, IOError, ValueError) as e:
+        raise ValueError(f"Worker file corrupted or unreadable: {filepath}. Error: {str(e)}")
+    
+    return True
+
+def validate_all_worker_files(worker_files, expected_datasets=None):
+    """
+    Validate all worker files before attempting to merge them.
+    
+    Args:
+        worker_files: List of worker file paths
+        expected_datasets: List of dataset names that should exist in each file
+    
+    Raises:
+        Exception: If any worker file is invalid
+    """
+    logging.info(f"Validating {len(worker_files)} worker files...")
+    
+    invalid_files = []
+    
+    for i, worker_file in enumerate(worker_files):
+        try:
+            validate_hdf5_file(worker_file, expected_datasets)
+            logging.debug(f"Worker file {i} validated successfully: {worker_file}")
+        except Exception as e:
+            logging.error(f"Worker file {i} validation failed: {worker_file}")
+            logging.error(f"Validation error: {str(e)}")
+            invalid_files.append((worker_file, str(e)))
+    
+    if invalid_files:
+        error_msg = f"Found {len(invalid_files)} invalid worker files:\n"
+        for filepath, error in invalid_files:
+            error_msg += f"  - {filepath}: {error}\n"
+        
+        logging.error(error_msg)
+        raise RuntimeError(f"Cannot proceed with {len(invalid_files)} corrupted worker files. "
+                         f"Check worker processes for errors.")
+    
+    logging.info("All worker files validated successfully")
+
+# Modified main function
+def main():
+    # ... existing setup code ...
+    
+    try:
+        # Your existing multiprocessing code here
+        # ...
+        
+        # CRITICAL: Add validation before file joining
+        logging.info("Validating worker files before merging...")
+        
+        # Define what datasets you expect in each worker file
+        expected_datasets = ['layouts', 'scores', 'farm_info']  # Adjust based on your actual datasets
+        
+        # Validate all worker files
+        validate_all_worker_files(worker_files, expected_datasets)
+        
+        # Now proceed with file joining - but still with error handling
+        logging.info("Starting file merge process...")
+        
+        for i, worker_file in enumerate(worker_files):
+            logging.info(f"Processing worker file {i+1}/{len(worker_files)}: {worker_file}")
+            
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # Your existing merge logic here
+                    pass
+                    
+            except Exception as e:
+                logging.error(f"Failed to process worker file {worker_file}: {str(e)}")
+                # Don't catch and continue - let it fail fast
+                raise RuntimeError(f"File merge failed on worker file {worker_file}: {str(e)}")
+        
+        logging.info("File merge completed successfully")
+        
+    except Exception as e:
+        logging.error(f"Process failed: {str(e)}")
+        # Clean up partial results if needed
+        cleanup_partial_results()
+        raise  # Re-raise to ensure the error is visible
+
+def cleanup_partial_results():
+    """Clean up any partial output files if the process fails"""
+    # Add cleanup logic for your specific case
+    pass
+```
+
+## Additional Improvements
+
+### 1. Add Worker Process Error Handling
+
+Make sure your worker processes also validate their output:
+
+```python
+def worker_process(args):
+    """Worker process with output validation"""
+    try:
+        # Your existing worker logic
+        results = process_batch(args)
+        
+        # Save results
+        output_file = save_results(results, args.output_path)
+        
+        # Validate the file we just wrote
+        validate_hdf5_file(output_file, expected_datasets=['layouts', 'scores', 'farm_info'])
+        
+        logging.info(f"Worker completed successfully: {output_file}")
+        return output_file
+        
+    except Exception as e:
+        logging.error(f"Worker process failed: {str(e)}")
+        # Clean up any partial files
+        if 'output_file' in locals() and os.path.exists(output_file):
+            os.remove(output_file)
+        raise  # Don't suppress the error
+```
+
+### 2. Add Progress Monitoring
+
+```python
+def monitor_worker_files(worker_files, check_interval=30):
+    """Monitor worker files as they're being created"""
+    import time
+    
+    while True:
+        existing_files = [f for f in worker_files if os.path.exists(f)]
+        valid_files = []
+        
+        for f in existing_files:
+            try:
+                validate_hdf5_file(f)
+                valid_files.append(f)
+            except:
+                logging.warning(f"Worker file not yet valid: {f}")
+        
+        logging.info(f"Progress: {len(valid_files)}/{len(worker_files)} worker files completed")
+        
+        if len(valid_files) == len(worker_files):
+            break
+            
+        time.sleep(check_interval)
+```
+
+## Key Principles Applied
+
+1. **Fail Fast**: Validate files before attempting to use them
+2. **Explicit Error Handling**: No broad try/except blocks that hide errors
+3. **Error Propagation**: All exceptions are re-raised after logging
+4. **Detailed Diagnostics**: Clear error messages showing which file failed and why
+5. **No Silent Failures**: Every error is logged and propagated
+
+This approach will catch the corrupted file issue immediately and give you clear information about which worker failed, allowing you to restart just that portion of the work rather than losing everything.

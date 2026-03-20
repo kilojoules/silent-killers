@@ -1,0 +1,219 @@
+## Diagnosis
+
+The issue is a **corrupted HDF5 file** that's causing the script to crash during the file joining/consolidation phase. The error "file signature not found" indicates that one of the worker files is corrupted or incomplete, likely due to:
+
+1. **Worker process crash** during file writing
+2. **Disk space exhaustion** during write operations
+3. **Process interruption** (SIGKILL, system shutdown, etc.)
+4. **Race conditions** in multiprocessing file operations
+
+The script completed 2999/3000 optimizations but crashed when trying to read one of the worker files for consolidation.
+
+## Solution
+
+Here's how to modify the script to detect corrupted files reliably and fail fast:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+def validate_worker_file(worker_file):
+    """
+    Validate that a worker HDF5 file is readable and contains expected structure.
+    Raises specific exceptions for different failure modes.
+    """
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file does not exist: {worker_file}")
+    
+    if os.path.getsize(worker_file) == 0:
+        raise ValueError(f"Worker file is empty: {worker_file}")
+    
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Verify file structure - adjust these checks based on your expected structure
+            if len(h5_in.keys()) == 0:
+                raise ValueError(f"Worker file has no datasets: {worker_file}")
+            
+            # Optional: Verify specific expected datasets/groups
+            # expected_keys = ['layouts', 'scores', 'metadata']  # adjust as needed
+            # missing_keys = [key for key in expected_keys if key not in h5_in.keys()]
+            # if missing_keys:
+            #     raise ValueError(f"Worker file missing expected datasets {missing_keys}: {worker_file}")
+            
+        logging.info(f"Validated worker file: {worker_file}")
+        return True
+        
+    except (OSError, IOError) as e:
+        # This catches HDF5 corruption, signature errors, etc.
+        raise OSError(f"Corrupted or unreadable HDF5 file: {worker_file}. Error: {e}")
+
+def validate_all_worker_files(worker_files):
+    """
+    Validate all worker files before attempting to process them.
+    Fails fast on first invalid file.
+    """
+    logging.info(f"Validating {len(worker_files)} worker files...")
+    
+    for i, worker_file in enumerate(worker_files):
+        try:
+            validate_worker_file(worker_file)
+        except Exception as e:
+            logging.error(f"Validation failed for worker file {i+1}/{len(worker_files)}: {worker_file}")
+            logging.error(f"Error details: {e}")
+            # Don't suppress the error - let it propagate
+            raise
+    
+    logging.info("All worker files validated successfully")
+
+def cleanup_corrupted_files(worker_files):
+    """
+    Remove corrupted files and log what was removed.
+    Only call this if you want to continue with partial results.
+    """
+    valid_files = []
+    
+    for worker_file in worker_files:
+        try:
+            validate_worker_file(worker_file)
+            valid_files.append(worker_file)
+        except Exception as e:
+            logging.warning(f"Removing corrupted worker file: {worker_file}")
+            logging.warning(f"Corruption details: {e}")
+            try:
+                os.remove(worker_file)
+                logging.info(f"Deleted corrupted file: {worker_file}")
+            except OSError as delete_error:
+                logging.error(f"Failed to delete corrupted file {worker_file}: {delete_error}")
+    
+    logging.info(f"Kept {len(valid_files)}/{len(worker_files)} valid worker files")
+    return valid_files
+
+def main():
+    # ... your existing multiprocessing code ...
+    
+    # After multiprocessing completes, before file consolidation:
+    worker_files = [f"worker_{i}.h5" for i in range(num_workers)]  # adjust pattern as needed
+    
+    try:
+        # OPTION 1: Strict validation - fail completely if any file is corrupted
+        validate_all_worker_files(worker_files)
+        
+        # OPTION 2: Permissive approach - continue with valid files only
+        # worker_files = cleanup_corrupted_files(worker_files)
+        # if len(worker_files) == 0:
+        #     raise RuntimeError("All worker files are corrupted - cannot continue")
+        
+        # Now proceed with file consolidation
+        logging.info("Beginning file consolidation...")
+        for worker_file in worker_files:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... your consolidation code ...
+                pass
+                
+    except Exception as e:
+        logging.error(f"File processing failed: {e}")
+        logging.error("Stopping execution - manual intervention required")
+        # Clean up partial results if desired
+        # cleanup_partial_results()
+        raise  # Don't suppress - let the error propagate
+
+if __name__ == "__main__":
+    main()
+```
+
+## Additional Improvements
+
+### 1. **Add Process Monitoring**
+```python
+import multiprocessing as mp
+import signal
+import sys
+
+def signal_handler(signum, frame):
+    logging.error(f"Received signal {signum} - cleaning up processes")
+    # Terminate worker processes cleanly
+    for process in active_processes:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+    sys.exit(1)
+
+# Register signal handlers
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
+```
+
+### 2. **Add Atomic File Writing**
+```python
+import tempfile
+import shutil
+
+def write_results_atomically(data, final_path):
+    """Write to temporary file first, then move to final location"""
+    temp_dir = os.path.dirname(final_path)
+    with tempfile.NamedTemporaryFile(dir=temp_dir, delete=False, suffix='.h5.tmp') as tmp_file:
+        temp_path = tmp_file.name
+    
+    try:
+        # Write to temporary file
+        with h5py.File(temp_path, 'w') as h5_out:
+            # ... write your data ...
+            pass
+        
+        # Atomic move to final location
+        shutil.move(temp_path, final_path)
+        logging.info(f"Successfully wrote results to {final_path}")
+        
+    except Exception as e:
+        # Clean up temporary file on failure
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+```
+
+### 3. **Add Progress Checkpointing**
+```python
+def save_checkpoint(completed_tasks, checkpoint_file):
+    """Save progress checkpoint"""
+    with open(checkpoint_file, 'w') as f:
+        json.dump({'completed': completed_tasks, 'timestamp': time.time()}, f)
+
+def load_checkpoint(checkpoint_file):
+    """Load progress checkpoint"""
+    if os.path.exists(checkpoint_file):
+        with open(checkpoint_file, 'r') as f:
+            return json.load(f)
+    return {'completed': [], 'timestamp': 0}
+```
+
+## Recovery Strategy
+
+For your current situation:
+
+1. **Identify the corrupted file**:
+```bash
+# Check which worker files exist and their sizes
+ls -la worker_*.h5
+
+# Test each file manually
+python -c "
+import h5py
+import sys
+for i in range(num_workers):
+    try:
+        with h5py.File(f'worker_{i}.h5', 'r') as f:
+            print(f'worker_{i}.h5: OK ({len(f.keys())} datasets)')
+    except Exception as e:
+        print(f'worker_{i}.h5: CORRUPTED - {e}')
+"
+```
+
+2. **Recover partial results** by using the cleanup function above to process only valid files.
+
+3. **Re-run only the missing computations** by checking which seeds/configurations are missing from the valid files.
+
+This approach ensures that corruption is detected immediately and doesn't silently produce incomplete results.

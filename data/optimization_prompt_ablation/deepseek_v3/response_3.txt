@@ -1,0 +1,175 @@
+Looking at this error, I can diagnose several issues:
+
+## Diagnosis
+
+1. **The Problem**: One of the worker HDF5 files is corrupted or incomplete (likely due to a crash during writing). The error occurs when trying to open `worker_file` for reading during the result aggregation phase.
+
+2. **The Evidence**:
+   - The script completed 2999/3000 optimizations successfully
+   - The error occurs at line 448 in `main()` when trying to open an HDF5 file
+   - The error message "file signature not found" indicates the file is either:
+     - Empty/incomplete (interrupted during write)
+     - Corrupted
+     - Not a valid HDF5 file
+
+3. **Root Cause**: The multiprocessing workers likely crashed or were killed while writing their results, leaving incomplete files. The main process continues assuming all files are valid.
+
+## Solution: Modify the Script
+
+Here's how to modify the script to detect and handle this reliably:
+
+```python
+import os
+import h5py
+import traceback
+from pathlib import Path
+
+def validate_h5_file(filepath):
+    """Validate that an HDF5 file is complete and readable."""
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"Worker file not found: {filepath}")
+    
+    if os.path.getsize(filepath) == 0:
+        raise ValueError(f"Worker file is empty: {filepath}")
+    
+    # Try to open and validate the file structure
+    try:
+        with h5py.File(filepath, 'r') as h5_in:
+            # Check for expected datasets/groups
+            if 'layouts' not in h5_in:
+                raise ValueError(f"Missing 'layouts' dataset in {filepath}")
+            
+            # Optionally validate data shape/size
+            layouts = h5_in['layouts']
+            if layouts.shape[0] == 0:
+                raise ValueError(f"Empty 'layouts' dataset in {filepath}")
+            
+            return True
+    except (OSError, ValueError) as e:
+        # Re-raise with additional context
+        raise RuntimeError(f"Invalid HDF5 file {filepath}: {str(e)}")
+
+def main():
+    # ... existing code ...
+    
+    # After all workers complete, validate files before aggregation
+    worker_files = []  # Your list of worker files
+    
+    print("Validating worker files...")
+    for i, worker_file in enumerate(worker_files):
+        try:
+            validate_h5_file(worker_file)
+            print(f"✓ Worker file {i+1}/{len(worker_files)} valid: {worker_file}")
+        except Exception as e:
+            print(f"✗ Worker file {i+1}/{len(worker_files)} invalid: {worker_file}")
+            print(f"  Error: {e}")
+            
+            # Clean up corrupted file
+            if os.path.exists(worker_file):
+                print(f"  Removing corrupted file: {worker_file}")
+                os.remove(worker_file)
+            
+            # Re-raise to stop the process
+            raise
+    
+    print("All worker files validated successfully.")
+    
+    # Now proceed with aggregation
+    for worker_file in worker_files:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... existing aggregation code ...
+```
+
+## Additional Improvements
+
+1. **Add file validation in worker processes**:
+```python
+def worker_process(args):
+    # ... existing worker code ...
+    
+    try:
+        # Write results
+        with h5py.File(output_file, 'w') as h5_out:
+            # ... write data ...
+            h5_out.flush()  # Ensure data is written to disk
+            os.fsync(h5_out.fileno())  # Force OS to write to disk
+    except Exception as e:
+        # If writing fails, clean up partial file
+        if os.path.exists(output_file):
+            os.remove(output_file)
+        raise
+```
+
+2. **Use atomic file writing**:
+```python
+import tempfile
+
+def safe_write_h5(data, filename):
+    """Write HDF5 file atomically to prevent corruption."""
+    # Write to temporary file first
+    temp_dir = os.path.dirname(filename)
+    with tempfile.NamedTemporaryFile(dir=temp_dir, suffix='.h5', delete=False) as tmp:
+        temp_filename = tmp.name
+    
+    try:
+        # Write to temp file
+        with h5py.File(temp_filename, 'w') as h5_out:
+            # ... write data ...
+            h5_out.flush()
+            os.fsync(h5_out.fileno())
+        
+        # Atomically rename to final filename
+        os.replace(temp_filename, filename)
+    except Exception:
+        # Clean up temp file on error
+        if os.path.exists(temp_filename):
+            os.remove(temp_filename)
+        raise
+```
+
+3. **Add timeout and retry logic** (optional):
+```python
+import time
+
+def robust_h5_open(filename, max_retries=3, delay=1):
+    """Attempt to open HDF5 file with retries."""
+    for attempt in range(max_retries):
+        try:
+            return h5py.File(filename, 'r')
+        except OSError as e:
+            if attempt == max_retries - 1:
+                raise
+            time.sleep(delay)
+    raise OSError(f"Failed to open {filename} after {max_retries} attempts")
+```
+
+## Recovery Strategy
+
+For your current situation, you can:
+
+1. **Identify the bad file**:
+```bash
+# Check file sizes
+ls -lh worker_*.h5
+
+# Try to open each file
+python -c "import h5py; h5py.File('worker_X.h5', 'r')"
+```
+
+2. **Remove the corrupted file** and rerun just the missing computations.
+
+3. **Modify your script** to skip corrupted files and continue with valid ones (if partial results are acceptable):
+```python
+valid_files = []
+for worker_file in worker_files:
+    try:
+        validate_h5_file(worker_file)
+        valid_files.append(worker_file)
+    except Exception as e:
+        print(f"Skipping invalid file {worker_file}: {e}")
+        continue
+
+print(f"Processing {len(valid_files)}/{len(worker_files)} valid files")
+```
+
+The key principle is to validate files immediately after they're written and before attempting to read them, ensuring early failure with clear error messages.

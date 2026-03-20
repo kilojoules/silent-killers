@@ -1,0 +1,233 @@
+Looking at this error, the issue is clear: **one or more worker HDF5 files are corrupted or incomplete** (hence "file signature not found"), but the script only discovers this during the final merge phase after 9+ hours of computation.
+
+## Root Cause Analysis
+
+1. **Late Error Detection**: The script validates worker files only when merging results, not when workers complete
+2. **Silent Worker Failures**: Worker processes likely crashed or were interrupted while writing HDF5 files, leaving corrupted files behind
+3. **No Intermediate Validation**: There's no mechanism to detect file corruption as it happens
+
+## Solution: Add Robust Validation and Early Detection
+
+Here's how to modify the script to catch these issues early and fail fast:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+def validate_hdf5_file(filepath, expected_keys=None, min_size_bytes=1024):
+    """
+    Validate HDF5 file integrity and content.
+    
+    Args:
+        filepath: Path to HDF5 file
+        expected_keys: List of required dataset/group keys
+        min_size_bytes: Minimum expected file size
+    
+    Returns:
+        bool: True if valid, raises exception if invalid
+    """
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"Worker file not found: {filepath}")
+    
+    # Check file size
+    file_size = os.path.getsize(filepath)
+    if file_size < min_size_bytes:
+        raise ValueError(f"Worker file too small ({file_size} bytes): {filepath}")
+    
+    # Attempt to open and validate HDF5 structure
+    try:
+        with h5py.File(filepath, 'r') as h5_file:
+            # Check for expected keys if provided
+            if expected_keys:
+                missing_keys = []
+                for key in expected_keys:
+                    if key not in h5_file:
+                        missing_keys.append(key)
+                if missing_keys:
+                    raise KeyError(f"Missing required datasets {missing_keys} in {filepath}")
+            
+            # Verify we can read at least one dataset
+            if len(h5_file.keys()) == 0:
+                raise ValueError(f"Empty HDF5 file: {filepath}")
+                
+            # Try to read a small amount of data from each dataset
+            for key in h5_file.keys():
+                try:
+                    dataset = h5_file[key]
+                    if hasattr(dataset, 'shape') and len(dataset.shape) > 0:
+                        # Try to read first element
+                        _ = dataset[0] if dataset.shape[0] > 0 else None
+                except Exception as e:
+                    raise ValueError(f"Cannot read dataset '{key}' in {filepath}: {e}")
+                    
+    except OSError as e:
+        if "file signature not found" in str(e):
+            raise ValueError(f"Corrupted HDF5 file (invalid signature): {filepath}")
+        else:
+            raise ValueError(f"Cannot open HDF5 file {filepath}: {e}")
+    
+    return True
+
+def worker_completion_callback(result):
+    """Callback for successful worker completion - validate output immediately"""
+    worker_id, worker_file, completed_count = result
+    
+    try:
+        # Validate the worker file immediately
+        expected_keys = ['layouts', 'farm_info', 'seeds']  # Adjust based on your data structure
+        validate_hdf5_file(worker_file, expected_keys=expected_keys)
+        
+        logging.info(f"Worker {worker_id} completed successfully: {worker_file} ({completed_count} optimizations)")
+        
+    except Exception as e:
+        logging.error(f"Worker {worker_id} produced invalid output file {worker_file}: {e}")
+        # Remove corrupted file
+        try:
+            os.remove(worker_file)
+            logging.info(f"Removed corrupted file: {worker_file}")
+        except:
+            pass
+        # Re-raise to fail the entire process
+        raise RuntimeError(f"Worker {worker_id} failed validation: {e}")
+
+def worker_error_callback(error):
+    """Callback for worker errors"""
+    logging.error(f"Worker process failed: {error}")
+    raise RuntimeError(f"Worker process error: {error}")
+
+def main():
+    # ... your existing setup code ...
+    
+    # Submit jobs with proper error handling
+    futures = []
+    
+    with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        try:
+            # Submit all jobs
+            for worker_id, tasks in enumerate(worker_tasks):
+                future = executor.submit(worker_function, worker_id, tasks, output_dir)
+                futures.append((worker_id, future))
+            
+            # Process results as they complete
+            completed_workers = []
+            failed_workers = []
+            
+            for worker_id, future in futures:
+                try:
+                    result = future.result(timeout=3600)  # 1 hour timeout per worker
+                    worker_completion_callback(result)
+                    completed_workers.append(worker_id)
+                    
+                except Exception as e:
+                    logging.error(f"Worker {worker_id} failed: {e}")
+                    failed_workers.append((worker_id, str(e)))
+                    
+                    # Cancel remaining workers and fail fast
+                    for _, remaining_future in futures:
+                        remaining_future.cancel()
+                    
+                    raise RuntimeError(f"Worker {worker_id} failed, stopping all workers: {e}")
+        
+        except KeyboardInterrupt:
+            logging.info("Received interrupt signal, cancelling workers...")
+            for _, future in futures:
+                future.cancel()
+            raise
+    
+    # Validate ALL worker files before merging
+    logging.info("Validating all worker files before merge...")
+    worker_files = []
+    
+    for worker_id in range(len(worker_tasks)):
+        worker_file = os.path.join(output_dir, f"worker_{worker_id}_layouts.h5")
+        
+        try:
+            validate_hdf5_file(worker_file, expected_keys=['layouts', 'farm_info', 'seeds'])
+            worker_files.append(worker_file)
+            logging.info(f"Worker file {worker_id} validated successfully")
+            
+        except Exception as e:
+            logging.error(f"Worker file {worker_id} validation failed: {e}")
+            raise RuntimeError(f"Cannot proceed with merge - worker file {worker_id} is invalid: {e}")
+    
+    # Now merge the validated files
+    logging.info(f"All {len(worker_files)} worker files validated. Starting merge...")
+    
+    try:
+        merge_worker_files(worker_files, final_output_file)
+        logging.info("Merge completed successfully")
+        
+        # Clean up worker files only after successful merge
+        for worker_file in worker_files:
+            os.remove(worker_file)
+            
+    except Exception as e:
+        logging.error(f"Merge failed: {e}")
+        raise RuntimeError(f"Failed to merge results: {e}")
+
+def worker_function(worker_id, tasks, output_dir):
+    """Modified worker function with validation"""
+    worker_file = os.path.join(output_dir, f"worker_{worker_id}_layouts.h5")
+    
+    try:
+        # ... your existing worker computation code ...
+        
+        # After writing results, validate the file before returning
+        validate_hdf5_file(worker_file, expected_keys=['layouts', 'farm_info', 'seeds'])
+        
+        return worker_id, worker_file, len(tasks)
+        
+    except Exception as e:
+        # Clean up partial file on error
+        if os.path.exists(worker_file):
+            try:
+                os.remove(worker_file)
+            except:
+                pass
+        raise RuntimeError(f"Worker {worker_id} failed: {e}")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        logging.error(f"Script failed: {e}")
+        raise  # Re-raise to ensure non-zero exit code
+```
+
+## Key Improvements:
+
+1. **Immediate Validation**: Each worker file is validated as soon as the worker completes
+2. **Fail Fast**: Any validation failure immediately stops all workers and exits
+3. **Pre-merge Validation**: Double-check all files before starting the expensive merge operation
+4. **Proper Error Propagation**: All errors are logged and re-raised, no silent failures
+5. **Cleanup on Failure**: Corrupted files are removed to prevent confusion
+6. **Timeout Protection**: Workers that hang are terminated
+
+## Recovery Strategy:
+
+For your current situation with potentially corrupted files, add this diagnostic script:
+
+```python
+def diagnose_worker_files(output_dir, num_workers):
+    """Diagnose which worker files are corrupted"""
+    valid_files = []
+    corrupted_files = []
+    
+    for worker_id in range(num_workers):
+        worker_file = os.path.join(output_dir, f"worker_{worker_id}_layouts.h5")
+        
+        try:
+            validate_hdf5_file(worker_file)
+            valid_files.append(worker_id)
+            print(f"✓ Worker {worker_id}: Valid")
+        except Exception as e:
+            corrupted_files.append((worker_id, str(e)))
+            print(f"✗ Worker {worker_id}: {e}")
+    
+    print(f"\nSummary: {len(valid_files)} valid, {len(corrupted_files)} corrupted")
+    return valid_files, corrupted_files
+```
+
+This approach ensures you'll never waste 9+ hours again only to discover corrupted files at the end.

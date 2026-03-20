@@ -1,0 +1,144 @@
+Looking at this error, the issue is clear: **one or more worker HDF5 files are corrupted or incomplete** (likely due to a worker process crash or interruption), but the main process doesn't detect this until it tries to read them during the joining phase.
+
+The error `OSError: Unable to synchronously open file (file signature not found)` means the HDF5 file is corrupted - it doesn't have a valid HDF5 header/signature.
+
+## Diagnosis
+
+The problem occurs in the file joining logic around line 448. The script processes 3000 tasks but only completes 2999 successfully, meaning one worker file is invalid. However, the validation doesn't catch this until the main process tries to open the corrupted file.
+
+## Solution
+
+Here's how to modify the script to detect invalid worker files reliably and fail fast:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+def validate_worker_file(worker_file):
+    """
+    Validate that a worker file exists and is a valid HDF5 file.
+    Returns True if valid, False otherwise.
+    """
+    if not os.path.exists(worker_file):
+        logging.error(f"Worker file does not exist: {worker_file}")
+        return False
+    
+    if os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file is empty: {worker_file}")
+        return False
+    
+    try:
+        # Try to open and immediately close the file to verify it's valid HDF5
+        with h5py.File(worker_file, 'r') as h5_test:
+            # Optionally verify expected structure exists
+            # if 'expected_dataset' not in h5_test:
+            #     logging.error(f"Worker file missing expected dataset: {worker_file}")
+            #     return False
+            pass
+        return True
+    except Exception as e:
+        logging.error(f"Worker file is corrupted or invalid: {worker_file}, error: {e}")
+        return False
+
+def main():
+    # ... your existing setup code ...
+    
+    # After multiprocessing is complete, validate ALL worker files before joining
+    logging.info("Validating worker files before joining...")
+    invalid_files = []
+    
+    for i in range(num_workers):
+        worker_file = f"{output_file_base}_worker_{i}.h5"
+        if not validate_worker_file(worker_file):
+            invalid_files.append(worker_file)
+    
+    # FAIL FAST if any files are invalid
+    if invalid_files:
+        error_msg = f"Found {len(invalid_files)} invalid worker files: {invalid_files}"
+        logging.error(error_msg)
+        logging.error("Cannot proceed with joining. Check worker processes for errors.")
+        
+        # Clean up invalid files to avoid confusion
+        for invalid_file in invalid_files:
+            try:
+                if os.path.exists(invalid_file):
+                    os.remove(invalid_file)
+                    logging.info(f"Removed corrupted file: {invalid_file}")
+            except Exception as e:
+                logging.warning(f"Could not remove corrupted file {invalid_file}: {e}")
+        
+        raise RuntimeError(error_msg)
+    
+    logging.info("All worker files validated successfully. Proceeding with join.")
+    
+    # Now proceed with the existing joining logic
+    with h5py.File(output_file, 'w') as h5_out:
+        for i in range(num_workers):
+            worker_file = f"{output_file_base}_worker_{i}.h5"
+            
+            # We already validated this file, but add one more check for safety
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # ... your existing joining logic ...
+                    pass
+            except Exception as e:
+                # This should not happen after validation, but if it does, fail immediately
+                error_msg = f"Unexpected error reading validated worker file {worker_file}: {e}"
+                logging.error(error_msg)
+                raise RuntimeError(error_msg) from e
+            
+            # Clean up worker file after successful processing
+            try:
+                os.remove(worker_file)
+                logging.debug(f"Removed processed worker file: {worker_file}")
+            except Exception as e:
+                logging.warning(f"Could not remove worker file {worker_file}: {e}")
+```
+
+## Additional Improvements
+
+1. **Add worker process error handling**:
+```python
+def worker_function(args):
+    try:
+        # ... your existing worker logic ...
+        return result
+    except Exception as e:
+        logging.error(f"Worker process failed: {e}")
+        # Don't create a partial/corrupted output file
+        raise  # Let the error propagate
+```
+
+2. **Check multiprocessing results**:
+```python
+# After your multiprocessing pool execution
+results = []
+for result in pool.imap_unordered(worker_function, tasks):
+    if result is None:  # or however you detect failure
+        logging.error("Worker returned None/failed result")
+        raise RuntimeError("Worker process failed")
+    results.append(result)
+```
+
+3. **Add progress tracking with error detection**:
+```python
+completed_successfully = 0
+total_tasks = len(tasks)
+
+for result in tqdm(pool.imap_unordered(worker_function, tasks), total=total_tasks):
+    completed_successfully += 1
+
+if completed_successfully != total_tasks:
+    raise RuntimeError(f"Only {completed_successfully}/{total_tasks} completed successfully")
+```
+
+## Recovery Strategy
+
+For your current situation:
+1. The corrupted worker file should be identified and removed
+2. You'll need to re-run the missing computations (likely just 1 out of 3000)
+3. Consider checkpointing intermediate results so you don't lose 9+ hours of work
+
+The key principle: **validate early, fail fast, and never silently ignore corruption**.

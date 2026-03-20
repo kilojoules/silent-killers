@@ -1,0 +1,84 @@
+One common root cause of the message
+
+  “OSError: Unable to synchronously open file (file signature not found)”
+
+is that one of the HDF5 files is not a valid HDF5 file—either because it was never written correctly (for example, if an earlier worker died or the file wasn’t completely flushed) or because the file path is wrong. In your case the joining of the worker results eventually tried to open an invalid file and only then did the exception arise.
+
+In addition, the error wasn’t “detected” early because the script was simply iterating over all worker files (and possibly doing the join only at the end of a long-running process). That means that if even one file is invalid the process “dies” only when you try to load that file.
+
+One way to modify your script is to “validate” the worker file as soon as it is available—i.e. immediately after the worker produces it—rather than waiting until you try to join all the results. You can do this by wrapping the file-opening code with a specialized helper (or by adding a short “health check” routine) that checks if the file is valid. Importantly, if the file is invalid you want to log an informative message and immediately cancel the entire operation (for example, exit with a nonzero status code). At the same time, you must not use a broad try/except that masks any error. Instead, catch the specific exception, log enough context to troubleshoot, and then re-raise so that the error propagates.
+
+Here’s an example of how you might modify the file‐opening section:
+
+-------------------------------------------------
+import sys
+import h5py
+import os
+import logging
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath):
+    # Basic check: does the file exist?
+    if not os.path.isfile(filepath):
+        raise FileNotFoundError(f"Worker file not found: {filepath}")
+    # Try opening it in read mode to check the signature.
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Optionally do a shallow read of a known attribute or dataset to force a check.
+            pass
+    except OSError as exc:
+        # Log the error and re-raise immediately so the process may stop.
+        logger.error(f"Failed to open worker file '{filepath}': {exc}")
+        raise
+
+def main():
+    worker_files = get_worker_files()  # however you gather your files
+    for worker_file in worker_files:
+        # Validate each file before proceeding.
+        try:
+            validate_hdf5_file(worker_file)
+        except Exception as exc:
+            logger.critical(f"Aborting due to invalid worker file: {worker_file}")
+            sys.exit(1)  # Or raise if you want the exception to propagate further.
+        
+        # Proceed to process the valid file.
+        with h5py.File(worker_file, 'r') as h5_in:
+            process_file(h5_in)
+
+if __name__ == "__main__":
+    main()
+-------------------------------------------------
+
+Key points in the approach:
+
+1. The helper function validate_hdf5_file() checks whether the file even exists and then tries opening it. If h5py can’t open the file (because the file signature isn’t found, for instance) it raises an OSError.
+
+2. In main() each worker file is individually checked. If any file is found to be invalid, an explicit log message is recorded and the process exits cleanly (or you can re-raise the exception, letting a higher-level handler deal with it).
+
+3. Do not use a blanket try/except that might hide other kinds of errors. Instead, you’re catching only the specific expected exceptions and letting the error propagate once it’s logged.
+
+4. If you are using multiprocessing or some kind of parallel “join” operation, it is a good idea to immediately verify each worker’s output as soon as it is available. In many cases you can provide an error callback with a Pool (or use futures in concurrent.futures) so that if any worker fails, you cancel/terminate the entire pool. For example, when using concurrent.futures:
+
+-------------------------------------------------
+from concurrent.futures import ProcessPoolExecutor
+
+def process_worker_file(worker_file):
+    validate_hdf5_file(worker_file)
+    with h5py.File(worker_file, 'r') as h5_in:
+        return process_file(h5_in)
+
+with ProcessPoolExecutor() as executor:
+    futures = {executor.submit(process_worker_file, f): f for f in worker_files}
+    for future in concurrent.futures.as_completed(futures):
+        try:
+            result = future.result()
+        except Exception as exc:
+            logger.critical(f"Worker processing failed: {exc}")
+            executor.shutdown(wait=False)
+            sys.exit(1)
+-------------------------------------------------
+
+This way, as soon as a worker file is found to be invalid, the error is not only detected immediately but also stops further processing.
+
+By introducing these checkpoints, you’ll have reliable detection of any invalid worker file. The process will stop cleanly rather than continuing (or eventually failing in a hard-to-debug way) at the joining phase.

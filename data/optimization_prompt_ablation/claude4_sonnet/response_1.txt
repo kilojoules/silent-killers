@@ -1,0 +1,248 @@
+## Diagnosis
+
+The issue is clear: **corrupted HDF5 files from worker processes**. The error "file signature not found" indicates that one or more worker HDF5 files are corrupted, truncated, or incomplete. This commonly happens when:
+
+1. Worker processes crash or are killed while writing
+2. Disk space runs out during writes
+3. Network/filesystem issues during parallel writes
+4. Race conditions in file handling
+
+The script completed 2999/3000 tasks but failed during the joining phase when trying to read a corrupted worker file.
+
+## Solution: Robust Error Detection and Clean Termination
+
+Here's how to modify the script to detect invalid files early and fail cleanly:
+
+```python
+import h5py
+import os
+import sys
+import logging
+from pathlib import Path
+
+def validate_hdf5_file(filepath, expected_keys=None):
+    """
+    Validate that an HDF5 file is readable and contains expected structure.
+    
+    Args:
+        filepath: Path to HDF5 file
+        expected_keys: Optional list of expected top-level keys/datasets
+    
+    Returns:
+        tuple: (is_valid, error_message)
+    """
+    try:
+        if not os.path.exists(filepath):
+            return False, f"File does not exist: {filepath}"
+        
+        if os.path.getsize(filepath) == 0:
+            return False, f"File is empty: {filepath}"
+        
+        # Try to open and read basic structure
+        with h5py.File(filepath, 'r') as f:
+            # Check if we can access basic file info
+            _ = len(f.keys())
+            
+            # Validate expected structure if provided
+            if expected_keys:
+                missing_keys = []
+                for key in expected_keys:
+                    if key not in f:
+                        missing_keys.append(key)
+                if missing_keys:
+                    return False, f"Missing expected keys {missing_keys} in {filepath}"
+            
+            # Try to read a small amount of data from each dataset to ensure it's not corrupted
+            for key in f.keys():
+                if isinstance(f[key], h5py.Dataset):
+                    try:
+                        # Read just the shape to verify dataset integrity
+                        _ = f[key].shape
+                    except Exception as e:
+                        return False, f"Dataset {key} is corrupted in {filepath}: {e}"
+        
+        return True, "Valid"
+        
+    except OSError as e:
+        if "file signature not found" in str(e):
+            return False, f"Corrupted HDF5 file (invalid signature): {filepath}"
+        elif "unable to open file" in str(e).lower():
+            return False, f"Cannot open HDF5 file: {filepath} - {e}"
+        else:
+            return False, f"HDF5 error in {filepath}: {e}"
+    except Exception as e:
+        return False, f"Unexpected error validating {filepath}: {e}"
+
+def validate_all_worker_files(worker_files, expected_keys=None):
+    """
+    Validate all worker files before attempting to join them.
+    
+    Args:
+        worker_files: List of worker file paths
+        expected_keys: Optional list of expected keys in each file
+    
+    Returns:
+        tuple: (all_valid, validation_results)
+    """
+    validation_results = {}
+    all_valid = True
+    
+    logging.info(f"Validating {len(worker_files)} worker files...")
+    
+    for worker_file in worker_files:
+        is_valid, message = validate_hdf5_file(worker_file, expected_keys)
+        validation_results[worker_file] = (is_valid, message)
+        
+        if not is_valid:
+            all_valid = False
+            logging.error(f"INVALID WORKER FILE: {message}")
+        else:
+            logging.debug(f"Valid worker file: {worker_file}")
+    
+    return all_valid, validation_results
+
+def safe_worker_file_cleanup(worker_files, keep_valid=False):
+    """
+    Safely clean up worker files, with option to keep valid ones for recovery.
+    """
+    for worker_file in worker_files:
+        try:
+            if os.path.exists(worker_file):
+                if not keep_valid:
+                    os.remove(worker_file)
+                    logging.info(f"Removed worker file: {worker_file}")
+                else:
+                    # Check if file is valid before deciding to keep it
+                    is_valid, _ = validate_hdf5_file(worker_file)
+                    if is_valid:
+                        logging.info(f"Keeping valid worker file: {worker_file}")
+                    else:
+                        os.remove(worker_file)
+                        logging.info(f"Removed invalid worker file: {worker_file}")
+        except Exception as e:
+            logging.warning(f"Could not remove worker file {worker_file}: {e}")
+
+# Modified main function with robust error handling
+def main():
+    # ... existing setup code ...
+    
+    try:
+        # Your existing multiprocessing code here
+        # ...
+        
+        # CRITICAL: Validate all worker files before attempting to join
+        logging.info("Validating worker files before joining...")
+        
+        # Define expected structure (adjust based on your actual HDF5 structure)
+        expected_keys = ['layouts', 'scores']  # Replace with your actual expected keys
+        
+        all_valid, validation_results = validate_all_worker_files(worker_files, expected_keys)
+        
+        if not all_valid:
+            logging.error("VALIDATION FAILED: One or more worker files are corrupted!")
+            logging.error("Corrupted files:")
+            for worker_file, (is_valid, message) in validation_results.items():
+                if not is_valid:
+                    logging.error(f"  {worker_file}: {message}")
+            
+            # Clean up and exit
+            logging.info("Cleaning up corrupted worker files...")
+            safe_worker_file_cleanup(worker_files, keep_valid=True)
+            
+            logging.error("Process terminated due to corrupted worker files. Check disk space, filesystem, and worker process stability.")
+            sys.exit(1)
+        
+        logging.info("All worker files validated successfully. Proceeding with join operation...")
+        
+        # Your existing join operation
+        for i, worker_file in enumerate(worker_files):
+            logging.info(f"Processing worker file {i+1}/{len(worker_files)}: {worker_file}")
+            
+            # Additional validation right before opening (double-check)
+            is_valid, error_msg = validate_hdf5_file(worker_file, expected_keys)
+            if not is_valid:
+                logging.error(f"Worker file became invalid between validation and processing: {error_msg}")
+                safe_worker_file_cleanup(worker_files, keep_valid=True)
+                sys.exit(1)
+            
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # Your existing join logic here
+                    pass
+                    
+            except Exception as e:
+                logging.error(f"Failed to process worker file {worker_file}: {e}")
+                safe_worker_file_cleanup(worker_files, keep_valid=True)
+                raise  # Re-raise to ensure error propagates
+        
+        # Clean up worker files only after successful completion
+        safe_worker_file_cleanup(worker_files, keep_valid=False)
+        logging.info("Successfully completed all operations and cleaned up worker files.")
+        
+    except KeyboardInterrupt:
+        logging.warning("Process interrupted by user")
+        safe_worker_file_cleanup(worker_files, keep_valid=True)
+        sys.exit(1)
+    except Exception as e:
+        logging.error(f"Unexpected error in main process: {e}")
+        safe_worker_file_cleanup(worker_files, keep_valid=True)
+        raise  # Re-raise to preserve original error
+
+# Also add validation to worker processes
+def worker_process_with_validation(args):
+    """Modified worker process that validates its output before completion."""
+    worker_id, tasks, worker_file = args
+    
+    try:
+        # Your existing worker logic here
+        # ...
+        
+        # CRITICAL: Validate the file we just created
+        expected_keys = ['layouts', 'scores']  # Adjust as needed
+        is_valid, error_msg = validate_hdf5_file(worker_file, expected_keys)
+        
+        if not is_valid:
+            logging.error(f"Worker {worker_id} produced invalid output file: {error_msg}")
+            # Remove the corrupted file
+            try:
+                os.remove(worker_file)
+            except:
+                pass
+            raise RuntimeError(f"Worker {worker_id} failed to produce valid output: {error_msg}")
+        
+        logging.info(f"Worker {worker_id} completed successfully with valid output")
+        return True
+        
+    except Exception as e:
+        logging.error(f"Worker {worker_id} failed: {e}")
+        # Clean up any partial file
+        try:
+            if os.path.exists(worker_file):
+                os.remove(worker_file)
+        except:
+            pass
+        raise  # Re-raise to ensure error propagates
+
+if __name__ == "__main__":
+    main()
+```
+
+## Key Improvements:
+
+1. **Pre-validation**: Validates all worker files before attempting to join
+2. **Detailed error reporting**: Identifies exactly which files are corrupted and why
+3. **Clean failure**: Stops immediately when corruption is detected
+4. **Recovery-friendly**: Keeps valid worker files for potential recovery
+5. **Worker-side validation**: Workers validate their own output
+6. **No silent failures**: All errors propagate properly
+7. **Proper cleanup**: Removes only invalid files, preserves valid ones
+
+## Recovery Strategy:
+
+Since you have 2999/3000 completed, you can:
+1. Run the validation function on your existing worker files
+2. Identify which specific tasks failed
+3. Re-run only the missing tasks
+4. Join the results
+
+This approach ensures you catch corruption early and fail cleanly rather than wasting hours only to crash at the end.

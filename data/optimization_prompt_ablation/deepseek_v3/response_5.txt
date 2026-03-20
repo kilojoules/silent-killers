@@ -1,0 +1,172 @@
+Looking at this error, I can diagnose the issue:
+
+## Problem Diagnosis
+
+1. **The script completed 2999/3000 optimizations successfully** - meaning one worker process failed
+2. **The error occurs during the file joining phase** when trying to read a worker file with `h5py.File(worker_file, 'r')`
+3. **The specific error is `OSError: Unable to synchronously open file (file signature not found)`** - this indicates one of the worker HDF5 files is corrupted or incomplete
+4. **The repeated "130 possible points..." messages** suggest some worker processes continued running after the main process crashed or after one worker failed
+
+## Root Cause
+One of the worker processes likely:
+- Crashed while writing its HDF5 file (leaving it incomplete/corrupted)
+- Was killed by the OS (OOM, timeout, etc.)
+- Had a disk I/O error during file writing
+- Was interrupted (Ctrl+C, SIGTERM) during file write
+
+## Solution: Modified Script with Robust Error Handling
+
+Here's how to modify the script to detect and handle this reliably:
+
+```python
+import os
+import h5py
+import logging
+from pathlib import Path
+
+def validate_worker_file(worker_file):
+    """Validate that a worker file exists and is a valid HDF5 file."""
+    worker_path = Path(worker_file)
+    
+    # Check if file exists
+    if not worker_path.exists():
+        raise FileNotFoundError(f"Worker file {worker_file} does not exist")
+    
+    # Check file size (empty HDF5 files are suspicious)
+    if worker_path.stat().st_size == 0:
+        raise ValueError(f"Worker file {worker_file} is empty (0 bytes)")
+    
+    # Try to open and validate the HDF5 file structure
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Check for expected structure/datasets
+            if 'layouts' not in h5_in:
+                raise ValueError(f"Worker file {worker_file} missing 'layouts' dataset")
+            if 'metadata' not in h5_in:
+                raise ValueError(f"Worker file {worker_file} missing 'metadata' group")
+            
+            # Verify datasets are not empty
+            layouts = h5_in['layouts']
+            if layouts.shape[0] == 0:
+                raise ValueError(f"Worker file {worker_file} has empty 'layouts' dataset")
+            
+            return True
+    except OSError as e:
+        # Re-raise with more context
+        raise OSError(f"Failed to open/validate HDF5 file {worker_file}: {str(e)}")
+
+def safe_read_worker_file(worker_file):
+    """Safely read a worker file with validation."""
+    validate_worker_file(worker_file)
+    
+    with h5py.File(worker_file, 'r') as h5_in:
+        layouts = h5_in['layouts'][:]
+        metadata = dict(h5_in['metadata'].attrs)
+    
+    return layouts, metadata
+
+def main():
+    # ... existing code ...
+    
+    # In the file joining section, add validation before processing:
+    worker_files = [...]  # Your list of worker files
+    
+    # Validate all worker files before processing
+    valid_worker_files = []
+    corrupted_files = []
+    
+    for worker_file in worker_files:
+        try:
+            validate_worker_file(worker_file)
+            valid_worker_files.append(worker_file)
+        except Exception as e:
+            logging.error(f"Invalid worker file {worker_file}: {e}")
+            corrupted_files.append(worker_file)
+    
+    if corrupted_files:
+        logging.error(f"Found {len(corrupted_files)} corrupted/incomplete worker files:")
+        for cf in corrupted_files:
+            logging.error(f"  - {cf}")
+        raise RuntimeError(f"Cannot proceed with {len(corrupted_files)} corrupted worker files")
+    
+    # Now process only valid files
+    for worker_file in valid_worker_files:
+        layouts, metadata = safe_read_worker_file(worker_file)
+        # ... process the data ...
+    
+    # ... rest of main function ...
+
+# Alternative: Add validation in worker processes before they exit
+def worker_process_function(args):
+    """Worker process with file validation before exit."""
+    try:
+        # ... do optimization work ...
+        
+        # Save results to HDF5
+        with h5py.File(output_file, 'w') as h5_out:
+            h5_out.create_dataset('layouts', data=layouts)
+            metadata_group = h5_out.create_group('metadata')
+            # ... set metadata attributes ...
+        
+        # Verify the file was written correctly
+        try:
+            with h5py.File(output_file, 'r') as h5_test:
+                _ = h5_test['layouts'][:]
+            logging.info(f"Worker successfully wrote and validated {output_file}")
+        except Exception as e:
+            logging.error(f"Worker failed to validate output file {output_file}: {e}")
+            # Clean up corrupted file
+            if os.path.exists(output_file):
+                os.remove(output_file)
+            raise  # Re-raise to propagate error
+        
+    except Exception as e:
+        logging.error(f"Worker process failed: {e}")
+        raise  # Important: re-raise to propagate error
+```
+
+## Additional Recommendations:
+
+1. **Add timeout handling** for worker processes:
+```python
+import signal
+import multiprocessing as mp
+
+def worker_with_timeout(args):
+    def timeout_handler(signum, frame):
+        raise TimeoutError("Worker timed out")
+    
+    signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(TIMEOUT_SECONDS)  # Set appropriate timeout
+    
+    try:
+        return worker_process_function(args)
+    finally:
+        signal.alarm(0)  # Disable alarm
+```
+
+2. **Add periodic checkpointing** so you can resume from last good state if a worker fails.
+
+3. **Monitor worker health** in the main process:
+```python
+# In main process
+pool = mp.Pool(processes=n_workers)
+results = []
+
+for task in tasks:
+    result = pool.apply_async(worker_with_timeout, args=(task,))
+    results.append(result)
+
+# Check results with timeout
+for i, result in enumerate(results):
+    try:
+        result.get(timeout=WORKER_TIMEOUT + 10)  # Extra buffer
+    except (mp.TimeoutError, Exception) as e:
+        logging.error(f"Worker {i} failed: {e}")
+        pool.terminate()  # Stop all workers
+        raise RuntimeError(f"Worker {i} failed, stopping all processes")
+```
+
+4. **Use file locking** or atomic writes to prevent reading partially written files.
+
+The key principle is to validate files immediately after creation (in workers) and before reading (in main process), and to stop cleanly with clear error messages when corruption is detected.

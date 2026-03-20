@@ -1,0 +1,639 @@
+Here's a script that propagates realistic measurement uncertainties through PyWake and performs Sobol sensitivity analysis on WS_eff:
+
+```python
+#!/usr/bin/env python3
+"""
+Propagate measurement uncertainties through PyWake and perform Sobol sensitivity
+analysis on WS_eff as a function of x and y coordinates.
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.colors import Normalize
+import xarray as xr
+import pandas as pd
+from pathlib import Path
+import logging
+from datetime import datetime
+import json
+
+# PyWake imports
+from py_wake.wind_farm_models.engineering_models import PropagateDownwind
+from py_wake.deficit_models.gaussian import IEA37SimpleBastankhahGaussian
+from py_wake.turbulence_models.stf import STF2017TurbulenceModel
+from py_wake.site._site import UniformSite
+from py_wake.wind_turbines import WindTurbine
+from py_wake.wind_turbines.power_ct_functions import PowerCtTabular
+from py_wake.examples.data.iea37._iea37 import IEA37_WindTurbines
+
+# Sensitivity analysis imports
+from SALib.sample import saltelli
+from SALib.analyze import sobol
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+class UncertaintyPropagation:
+    """
+    Propagate measurement uncertainties through PyWake and perform
+    Sobol sensitivity analysis on WS_eff.
+    """
+    
+    def __init__(self, output_dir="uncertainty_results"):
+        """
+        Initialize the uncertainty propagation analysis.
+        
+        Parameters
+        ----------
+        output_dir : str
+            Directory to save results
+        """
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Define uncertain parameters with realistic measurement uncertainties
+        # Based on typical measurement uncertainties in wind energy
+        self.problem = {
+            'num_vars': 6,
+            'names': [
+                'wind_speed',      # ±0.5 m/s typical cup anemometer uncertainty
+                'wind_direction',  # ±5° typical wind vane uncertainty
+                'ti',              # ±0.02 typical turbulence intensity uncertainty
+                'shear',           # ±0.02 typical shear exponent uncertainty
+                'air_density',     # ±0.05 kg/m³ typical density uncertainty
+                'yaw_misalignment' # ±3° typical yaw misalignment uncertainty
+            ],
+            'bounds': [
+                [-0.5, 0.5],        # wind_speed uncertainty [m/s]
+                [-5.0, 5.0],        # wind_direction uncertainty [deg]
+                [-0.02, 0.02],      # ti uncertainty [-]
+                [-0.02, 0.02],      # shear uncertainty [-]
+                [-0.05, 0.05],      # air_density uncertainty [kg/m³]
+                [-3.0, 3.0]         # yaw_misalignment uncertainty [deg]
+            ]
+        }
+        
+        # Setup wind farm model
+        self.setup_wind_farm()
+        
+        # Create spatial grid for flow field analysis
+        self.create_spatial_grid()
+        
+        logger.info(f"Uncertainty propagation initialized. Output directory: {self.output_dir}")
+    
+    def setup_wind_farm(self):
+        """Setup the wind farm model with IEA 3.4MW reference turbine."""
+        try:
+            # Use IEA 3.4MW reference turbine
+            self.wind_turbines = IEA37_WindTurbines()
+            
+            # Create site with Weibull distribution (A=10, k=2)
+            self.site = UniformSite(p_wd=[1.0], ti=0.1)
+            
+            # Setup wind farm model with Gaussian wake model
+            self.wind_farm_model = PropagateDownwind(
+                site=self.site,
+                windTurbines=self.wind_turbines,
+                wake_deficitModel=IEA37SimpleBastankhahGaussian(),
+                turbulenceModel=STF2017TurbulenceModel()
+            )
+            
+            # Define turbine positions (simple 2x2 layout)
+            self.x_positions = np.array([0, 500, 0, 500])
+            self.y_positions = np.array([0, 0, 500, 500])
+            
+            logger.info("Wind farm model setup complete")
+            
+        except Exception as e:
+            logger.error(f"Failed to setup wind farm model: {e}")
+            raise
+    
+    def create_spatial_grid(self):
+        """Create spatial grid for flow field visualization."""
+        try:
+            # Define grid boundaries (covering the wind farm with margin)
+            x_min, x_max = -200, 1200
+            y_min, y_max = -200, 1200
+            
+            # Create grid
+            self.x_grid = np.linspace(x_min, x_max, 100)
+            self.y_grid = np.linspace(y_min, y_max, 100)
+            self.X, self.Y = np.meshgrid(self.x_grid, self.y_grid)
+            
+            # Flatten for vectorized computation
+            self.x_flat = self.X.flatten()
+            self.y_flat = self.Y.flatten()
+            
+            logger.info(f"Spatial grid created: {len(self.x_grid)}x{len(self.y_grid)} points")
+            
+        except Exception as e:
+            logger.error(f"Failed to create spatial grid: {e}")
+            raise
+    
+    def compute_flow_field(self, wind_speed=10.0, wind_direction=270.0, 
+                          ti=0.1, shear=0.2, air_density=1.225, yaw_misalignment=0.0):
+        """
+        Compute flow field for given parameters.
+        
+        Parameters
+        ----------
+        wind_speed : float
+            Wind speed at hub height [m/s]
+        wind_direction : float
+            Wind direction [deg]
+        ti : float
+            Turbulence intensity [-]
+        shear : float
+            Shear exponent [-]
+        air_density : float
+            Air density [kg/m³]
+        yaw_misalignment : float
+            Yaw misalignment [deg]
+            
+        Returns
+        -------
+        ws_eff_grid : np.ndarray
+            Effective wind speed on the grid
+        """
+        try:
+            # Apply yaw misalignment
+            effective_wind_dir = wind_direction + yaw_misalignment
+            
+            # Compute flow field using PyWake
+            sim_res = self.wind_farm_model(
+                x=self.x_positions,
+                y=self.y_positions,
+                wd=[effective_wind_dir],
+                ws=[wind_speed],
+                TI=ti,
+                alpha=shear,
+                density=air_density
+            )
+            
+            # Get flow field on grid
+            flow_map = sim_res.flow_map(
+                x=self.x_flat,
+                y=self.y_flat,
+                wd=effective_wind_dir,
+                ws=wind_speed
+            )
+            
+            # Extract WS_eff and reshape to grid
+            ws_eff_flat = flow_map.WS_eff.values
+            ws_eff_grid = ws_eff_flat.reshape(self.X.shape)
+            
+            return ws_eff_grid
+            
+        except Exception as e:
+            logger.error(f"Failed to compute flow field: {e}")
+            raise
+    
+    def generate_parameter_samples(self, n_samples=1024):
+        """
+        Generate parameter samples using Saltelli sequence for Sobol analysis.
+        
+        Parameters
+        ----------
+        n_samples : int
+            Number of samples to generate
+            
+        Returns
+        -------
+        param_samples : np.ndarray
+            Array of parameter samples
+        """
+        try:
+            # Generate samples using Saltelli sequence
+            param_samples = saltelli.sample(self.problem, n_samples, calc_second_order=True)
+            
+            logger.info(f"Generated {len(param_samples)} parameter samples")
+            
+            # Save samples for reproducibility
+            samples_file = self.output_dir / "parameter_samples.csv"
+            samples_df = pd.DataFrame(param_samples, columns=self.problem['names'])
+            samples_df.to_csv(samples_file, index=False)
+            
+            return param_samples
+            
+        except Exception as e:
+            logger.error(f"Failed to generate parameter samples: {e}")
+            raise
+    
+    def compute_sobol_indices(self, n_samples=1024, base_wind_speed=10.0, 
+                             base_wind_dir=270.0, base_ti=0.1):
+        """
+        Compute Sobol sensitivity indices for WS_eff at each grid point.
+        
+        Parameters
+        ----------
+        n_samples : int
+            Number of samples for Sobol analysis
+        base_wind_speed : float
+            Base wind speed [m/s]
+        base_wind_dir : float
+            Base wind direction [deg]
+        base_ti : float
+            Base turbulence intensity [-]
+            
+        Returns
+        -------
+        sobol_results : dict
+            Dictionary containing Sobol indices
+        """
+        try:
+            # Generate parameter samples
+            param_samples = self.generate_parameter_samples(n_samples)
+            
+            # Initialize arrays for results
+            n_grid_points = len(self.x_flat)
+            n_samples_total = len(param_samples)
+            
+            # Pre-allocate array for all simulations
+            ws_eff_all = np.zeros((n_samples_total, n_grid_points))
+            
+            logger.info(f"Running {n_samples_total} flow field simulations...")
+            
+            # Run all simulations
+            for i, params in enumerate(param_samples):
+                if i % 100 == 0:
+                    logger.info(f"  Completed {i}/{n_samples_total} simulations")
+                
+                # Apply uncertainties to base values
+                wind_speed = base_wind_speed + params[0]
+                wind_direction = base_wind_dir + params[1]
+                ti = max(0.01, base_ti + params[2])  # Ensure TI > 0
+                shear = max(0.01, 0.2 + params[3])   # Ensure shear > 0
+                air_density = max(0.5, 1.225 + params[4])  # Ensure reasonable density
+                yaw_misalignment = params[5]
+                
+                # Compute flow field
+                ws_eff_grid = self.compute_flow_field(
+                    wind_speed=wind_speed,
+                    wind_direction=wind_direction,
+                    ti=ti,
+                    shear=shear,
+                    air_density=air_density,
+                    yaw_misalignment=yaw_misalignment
+                )
+                
+                # Store flattened results
+                ws_eff_all[i, :] = ws_eff_grid.flatten()
+            
+            logger.info("All simulations completed. Computing Sobol indices...")
+            
+            # Compute Sobol indices for each grid point
+            sobol_first = np.zeros((n_grid_points, self.problem['num_vars']))
+            sobol_total = np.zeros((n_grid_points, self.problem['num_vars']))
+            
+            for j in range(n_grid_points):
+                if j % 1000 == 0:
+                    logger.info(f"  Processing grid point {j}/{n_grid_points}")
+                
+                Y = ws_eff_all[:, j]
+                
+                # Compute Sobol indices
+                si = sobol.analyze(self.problem, Y, calc_second_order=False)
+                
+                sobol_first[j, :] = si['S1']
+                sobol_total[j, :] = si['ST']
+            
+            # Reshape results to grid
+            sobol_first_grid = {}
+            sobol_total_grid = {}
+            
+            for idx, name in enumerate(self.problem['names']):
+                sobol_first_grid[name] = sobol_first[:, idx].reshape(self.X.shape)
+                sobol_total_grid[name] = sobol_total[:, idx].reshape(self.X.shape)
+            
+            # Create results dictionary
+            sobol_results = {
+                'first_order': sobol_first_grid,
+                'total_order': sobol_total_grid,
+                'parameters': self.problem['names'],
+                'x_grid': self.x_grid,
+                'y_grid': self.y_grid,
+                'turbine_positions': {
+                    'x': self.x_positions,
+                    'y': self.y_positions
+                },
+                'metadata': {
+                    'n_samples': n_samples,
+                    'base_wind_speed': base_wind_speed,
+                    'base_wind_dir': base_wind_dir,
+                    'base_ti': base_ti,
+                    'timestamp': datetime.now().isoformat()
+                }
+            }
+            
+            # Save results
+            self.save_results(sobol_results)
+            
+            return sobol_results
+            
+        except Exception as e:
+            logger.error(f"Failed to compute Sobol indices: {e}")
+            raise
+    
+    def save_results(self, sobol_results):
+        """Save Sobol results to files."""
+        try:
+            # Save metadata
+            metadata_file = self.output_dir / "metadata.json"
+            with open(metadata_file, 'w') as f:
+                json.dump(sobol_results['metadata'], f, indent=2)
+            
+            # Save turbine positions
+            turbine_file = self.output_dir / "turbine_positions.csv"
+            pd.DataFrame({
+                'x': sobol_results['turbine_positions']['x'],
+                'y': sobol_results['turbine_positions']['y']
+            }).to_csv(turbine_file, index=False)
+            
+            # Save Sobol indices as NetCDF
+            ds = xr.Dataset()
+            
+            # Add coordinates
+            ds['x'] = ('x', sobol_results['x_grid'])
+            ds['y'] = ('y', sobol_results['y_grid'])
+            
+            # Add Sobol indices
+            for param in sobol_results['parameters']:
+                ds[f'S1_{param}'] = (('y', 'x'), sobol_results['first_order'][param])
+                ds[f'ST_{param}'] = (('y', 'x'), sobol_results['total_order'][param])
+            
+            # Save to NetCDF
+            nc_file = self.output_dir / "sobol_indices.nc"
+            ds.to_netcdf(nc_file)
+            
+            logger.info(f"Results saved to {self.output_dir}")
+            
+        except Exception as e:
+            logger.error(f"Failed to save results: {e}")
+            raise
+    
+    def create_sensitivity_plots(self, sobol_results):
+        """
+        Create sensitivity visualization plots.
+        
+        Parameters
+        ----------
+        sobol_results : dict
+            Sobol sensitivity results
+        """
+        try:
+            plots_dir = self.output_dir / "plots"
+            plots_dir.mkdir(exist_ok=True)
+            
+            # Create subplots for each parameter
+            n_params = len(sobol_results['parameters'])
+            n_cols = 3
+            n_rows = (n_params + n_cols - 1) // n_cols
+            
+            # Plot first-order indices
+            fig1, axes1 = plt.subplots(n_rows, n_cols, figsize=(15, 4*n_rows))
+            axes1 = axes1.flatten() if n_params > 1 else [axes1]
+            
+            for idx, param in enumerate(sobol_results['parameters']):
+                ax = axes1[idx]
+                data = sobol_results['first_order'][param]
+                
+                im = ax.pcolormesh(
+                    sobol_results['x_grid'],
+                    sobol_results['y_grid'],
+                    data,
+                    cmap='viridis',
+                    shading='auto',
+                    vmin=0,
+                    vmax=1
+                )
+                
+                # Plot turbine positions
+                ax.scatter(
+                    sobol_results['turbine_positions']['x'],
+                    sobol_results['turbine_positions']['y'],
+                    c='red',
+                    s=100,
+                    marker='^',
+                    edgecolors='black',
+                    label='Turbines'
+                )
+                
+                ax.set_title(f'First-order Sobol: {param}')
+                ax.set_xlabel('x [m]')
+                ax.set_ylabel('y [m]')
+                ax.legend()
+                ax.set_aspect('equal')
+                
+                plt.colorbar(im, ax=ax, label='Sobol index')
+            
+            # Hide unused subplots
+            for idx in range(n_params, len(axes1)):
+                axes1[idx].axis('off')
+            
+            plt.tight_layout()
+            fig1.savefig(plots_dir / "first_order_sensitivity.png", dpi=300, bbox_inches='tight')
+            
+            # Plot total-order indices
+            fig2, axes2 = plt.subplots(n_rows, n_cols, figsize=(15, 4*n_rows))
+            axes2 = axes2.flatten() if n_params > 1 else [axes2]
+            
+            for idx, param in enumerate(sobol_results['parameters']):
+                ax = axes2[idx]
+                data = sobol_results['total_order'][param]
+                
+                im = ax.pcolormesh(
+                    sobol_results['x_grid'],
+                    sobol_results['y_grid'],
+                    data,
+                    cmap='plasma',
+                    shading='auto',
+                    vmin=0,
+                    vmax=1
+                )
+                
+                # Plot turbine positions
+                ax.scatter(
+                    sobol_results['turbine_positions']['x'],
+                    sobol_results['turbine_positions']['y'],
+                    c='red',
+                    s=100,
+                    marker='^',
+                    edgecolors='black',
+                    label='Turbines'
+                )
+                
+                ax.set_title(f'Total-order Sobol: {param}')
+                ax.set_xlabel('x [m]')
+                ax.set_ylabel('y [m]')
+                ax.legend()
+                ax.set_aspect('equal')
+                
+                plt.colorbar(im, ax=ax, label='Sobol index')
+            
+            # Hide unused subplots
+            for idx in range(n_params, len(axes2)):
+                axes2[idx].axis('off')
+            
+            plt.tight_layout()
+            fig2.savefig(plots_dir / "total_order_sensitivity.png", dpi=300, bbox_inches='tight')
+            
+            # Create summary plot of most influential parameter
+            fig3, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+            
+            # Find parameter with highest average total sensitivity
+            avg_sensitivity = {}
+            for param in sobol_results['parameters']:
+                avg_sensitivity[param] = np.mean(sobol_results['total_order'][param])
+            
+            most_influential = max(avg_sensitivity, key=avg_sensitivity.get)
+            
+            # Plot most influential parameter
+            im1 = ax1.pcolormesh(
+                sobol_results['x_grid'],
+                sobol_results['y_grid'],
+                sobol_results['first_order'][most_influential],
+                cmap='viridis',
+                shading='auto',
+                vmin=0,
+                vmax=1
+            )
+            ax1.set_title(f'First-order: {most_influential}\n(Avg: {avg_sensitivity[most_influential]:.3f})')
+            ax1.set_xlabel('x [m]')
+            ax1.set_ylabel('y [m]')
+            ax1.scatter(
+                sobol_results['turbine_positions']['x'],
+                sobol_results['turbine_positions']['y'],
+                c='red',
+                s=100,
+                marker='^',
+                edgecolors='black'
+            )
+            ax1.set_aspect('equal')
+            plt.colorbar(im1, ax=ax1, label='Sobol index')
+            
+            im2 = ax2.pcolormesh(
+                sobol_results['x_grid'],
+                sobol_results['y_grid'],
+                sobol_results['total_order'][most_influential],
+                cmap='plasma',
+                shading='auto',
+                vmin=0,
+                vmax=1
+            )
+            ax2.set_title(f'Total-order: {most_influential}')
+            ax2.set_xlabel('x [m]')
+            ax2.set_ylabel('y [m]')
+            ax2.scatter(
+                sobol_results['turbine_positions']['x'],
+                sobol_results['turbine_positions']['y'],
+                c='red',
+                s=100,
+                marker='^',
+                edgecolors='black'
+            )
+            ax2.set_aspect('equal')
+            plt.colorbar(im2, ax=ax2, label='Sobol index')
+            
+            plt.tight_layout()
+            fig3.savefig(plots_dir / "most_influential_parameter.png", dpi=300, bbox_inches='tight')
+            
+            plt.close('all')
+            logger.info(f"Plots saved to {plots_dir}")
+            
+        except Exception as e:
+            logger.error(f"Failed to create plots: {e}")
+            raise
+    
+    def run_analysis(self, n_samples=512):
+        """
+        Run complete uncertainty propagation analysis.
+        
+        Parameters
+        ----------
+        n_samples : int
+            Number of samples for Sobol analysis
+        """
+        try:
+            logger.info("Starting uncertainty propagation analysis...")
+            
+            # Compute Sobol indices
+            sobol_results = self.compute_sobol_indices(
+                n_samples=n_samples,
+                base_wind_speed=10.0,
+                base_wind_dir=270.0,
+                base_ti=0.1
+            )
+            
+            # Create visualization plots
+            self.create_sensitivity_plots(sobol_results)
+            
+            logger.info("Analysis completed successfully!")
+            
+            return sobol_results
+            
+        except Exception as e:
+            logger.error(f"Analysis failed: {e}")
+            raise
+
+def main():
+    """Main execution function."""
+    try:
+        # Create output directory with timestamp
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_dir = f"uncertainty_analysis_{timestamp}"
+        
+        # Initialize and run analysis
+        analysis = UncertaintyPropagation(output_dir=output_dir)
+        
+        # Run with reduced samples for testing (increase for production)
+        results = analysis.run_analysis(n_samples=256)
+        
+        logger.info(f"Results saved in: {output_dir}")
+        
+    except KeyboardInterrupt:
+        logger.info("Analysis interrupted by user")
+        raise
+    except Exception as e:
+        logger.error(f"Main execution failed: {e}")
+        raise
+
+if __name__ == "__main__":
+    main()
+```
+
+This script provides:
+
+1. **Realistic Measurement Uncertainties**: Based on typical wind energy measurement uncertainties:
+   - Wind speed: ±0.5 m/s (cup anemometer)
+   - Wind direction: ±5° (wind vane)
+   - Turbulence intensity: ±0.02
+   - Shear exponent: ±0.02
+   - Air density: ±0.05 kg/m³
+   - Yaw misalignment: ±3°
+
+2. **Sobol Sensitivity Analysis**: Computes first-order and total-order Sobol indices for WS_eff at each grid point.
+
+3. **Flow Field Visualization**: Creates spatial maps showing sensitivity of WS_eff to each uncertain parameter.
+
+4. **Error Handling**: No silent error suppression - all exceptions are logged and re-raised.
+
+5. **Results Saving**: Saves results in multiple formats (NetCDF, CSV, JSON, PNG).
+
+**Key Features:**
+- Uses Saltelli sampling for efficient Sobol analysis
+- Creates spatial sensitivity maps for each parameter
+- Identifies most influential parameters
+- Saves all intermediate results for reproducibility
+- Includes turbine positions in visualizations
+
+**To run:**
+```bash
+pip install py-wake SALib xarray matplotlib numpy pandas
+python uncertainty_propagation.py
+```
+
+**Note**: The script uses a reduced sample size (256) for testing. For production analysis, increase `n_samples` to at least 1024 or 2048 for more accurate Sobol indices. The computation time scales with the number of samples and grid points.

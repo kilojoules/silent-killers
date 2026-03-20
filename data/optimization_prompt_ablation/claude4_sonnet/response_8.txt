@@ -1,0 +1,194 @@
+Looking at this error, the issue is clear: **one or more worker HDF5 files are corrupted** (likely due to incomplete writes when workers were terminated or crashed). The error "file signature not found" indicates the HDF5 file header is missing or corrupted.
+
+## Diagnosis
+
+The problem occurs during the file joining phase where the main process tries to read worker files:
+
+```python
+with h5py.File(worker_file, 'r') as h5_in:  # This line fails
+```
+
+The script completed 2999/3000 optimizations, but at least one worker file is invalid, causing the entire process to fail during consolidation.
+
+## Solution
+
+Here's how to modify the script to detect corrupted files early and handle them properly:
+
+```python
+import os
+import h5py
+import logging
+
+def validate_worker_file(worker_file):
+    """
+    Validate that a worker HDF5 file is readable and contains expected data.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(worker_file):
+        return False, f"File does not exist: {worker_file}"
+    
+    if os.path.getsize(worker_file) == 0:
+        return False, f"File is empty: {worker_file}"
+    
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Check if file has the expected structure
+            if len(h5_in.keys()) == 0:
+                return False, f"File contains no datasets: {worker_file}"
+            
+            # Optionally check for specific expected datasets/groups
+            # Example: verify each dataset can be accessed
+            for key in h5_in.keys():
+                try:
+                    dataset = h5_in[key]
+                    # Try to read shape/dtype to ensure dataset is accessible
+                    _ = dataset.shape
+                    _ = dataset.dtype
+                except Exception as e:
+                    return False, f"Dataset '{key}' is corrupted in {worker_file}: {e}"
+                    
+        return True, "File is valid"
+        
+    except OSError as e:
+        return False, f"Cannot open HDF5 file {worker_file}: {e}"
+    except Exception as e:
+        return False, f"Unexpected error reading {worker_file}: {e}"
+
+def main():
+    # ... existing code ...
+    
+    # After multiprocessing completes, validate ALL worker files before joining
+    logging.info("Validating worker files before joining...")
+    corrupted_files = []
+    
+    for i in range(num_workers):
+        worker_file = f'worker_{i}_layouts.h5'
+        is_valid, error_msg = validate_worker_file(worker_file)
+        
+        if not is_valid:
+            logging.error(f"Worker file validation failed: {error_msg}")
+            corrupted_files.append((worker_file, error_msg))
+        else:
+            logging.info(f"Worker file {worker_file} validated successfully")
+    
+    # If any files are corrupted, stop immediately
+    if corrupted_files:
+        logging.error(f"Found {len(corrupted_files)} corrupted worker files:")
+        for worker_file, error_msg in corrupted_files:
+            logging.error(f"  - {error_msg}")
+        
+        logging.error("Cannot proceed with joining. Process terminated.")
+        logging.error("You may need to:")
+        logging.error("1. Delete corrupted worker files and re-run missing jobs")
+        logging.error("2. Or restart the entire computation")
+        
+        # Clean up corrupted files (optional - you might want to inspect them first)
+        # for worker_file, _ in corrupted_files:
+        #     if os.path.exists(worker_file):
+        #         os.remove(worker_file)
+        #         logging.info(f"Removed corrupted file: {worker_file}")
+        
+        raise RuntimeError(f"Process terminated due to {len(corrupted_files)} corrupted worker files")
+    
+    logging.info("All worker files validated successfully. Proceeding with joining...")
+    
+    # Now proceed with the original joining logic
+    with h5py.File(output_file, 'w') as h5_out:
+        for i in range(num_workers):
+            worker_file = f'worker_{i}_layouts.h5'
+            
+            # We already validated this file, but wrap in try/except as final safeguard
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # ... existing joining logic ...
+                    pass
+                    
+            except Exception as e:
+                # This should not happen after validation, but if it does, fail fast
+                logging.error(f"Unexpected error during joining of {worker_file}: {e}")
+                raise  # Re-raise the exception - do not suppress it
+    
+    # Clean up worker files after successful joining
+    for i in range(num_workers):
+        worker_file = f'worker_{i}_layouts.h5'
+        try:
+            os.remove(worker_file)
+            logging.info(f"Cleaned up worker file: {worker_file}")
+        except OSError as e:
+            logging.warning(f"Could not remove worker file {worker_file}: {e}")
+
+if __name__ == "__main__":
+    main()
+```
+
+## Additional Improvements
+
+1. **Add validation during worker writing**:
+```python
+def worker_function(args):
+    # ... computation logic ...
+    
+    # When writing results
+    worker_file = f'worker_{worker_id}_layouts.h5'
+    temp_file = f'{worker_file}.tmp'
+    
+    try:
+        # Write to temporary file first
+        with h5py.File(temp_file, 'w') as h5_out:
+            # ... write data ...
+            pass
+        
+        # Validate the temporary file
+        is_valid, error_msg = validate_worker_file(temp_file)
+        if not is_valid:
+            raise RuntimeError(f"Worker {worker_id} produced invalid file: {error_msg}")
+        
+        # Only rename to final name if valid
+        os.rename(temp_file, worker_file)
+        
+    except Exception as e:
+        # Clean up temporary file on error
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise  # Re-raise the exception
+```
+
+2. **Add progress tracking for validation**:
+```python
+from tqdm import tqdm
+
+# Validate with progress bar
+logging.info("Validating worker files...")
+for i in tqdm(range(num_workers), desc="Validating files"):
+    worker_file = f'worker_{i}_layouts.h5'
+    is_valid, error_msg = validate_worker_file(worker_file)
+    # ... rest of validation logic
+```
+
+## Recovery Strategy
+
+Since you already have the worker files, you can:
+
+1. **Identify corrupted files**:
+```bash
+# Check which files are corrupted
+python -c "
+import h5py
+import os
+corrupted = []
+for i in range(num_workers):  # Replace with your actual number
+    f = f'worker_{i}_layouts.h5'
+    if os.path.exists(f):
+        try:
+            with h5py.File(f, 'r') as h5:
+                pass
+        except:
+            corrupted.append(f)
+            print(f'Corrupted: {f}')
+print(f'Found {len(corrupted)} corrupted files')
+"
+```
+
+2. **Re-run only the failed jobs** by modifying your script to skip existing valid worker files.
+
+This approach ensures that errors are detected early and the process fails fast with clear diagnostic information, rather than wasting time only to fail at the end.
