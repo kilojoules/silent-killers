@@ -1,0 +1,103 @@
+### Diagnosis: What happened?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic HDF5 error. It means `h5py` found a file with the expected name, but when it tried to read the header (the "signature"), the file was either **empty (0 bytes)**, **truncated**, or **corrupted**.
+
+**Why did this happen?**
+1.  **Partial Write:** A worker process likely crashed, timed out, or was killed by the OS (e.g., Out Of Memory killer) exactly while it was writing its HDF5 output.
+2.  **Filesystem Latency:** On high-performance computing (HPC) clusters, sometimes the file is "created" on the metadata server but the content hasn't been flushed to disk when the main process tries to open it.
+3.  **The "2999/3000" Clue:** Your log says 2999 succeeded. This confirms that exactly one worker failed to produce a valid file, but your script's logic assumed that if the file *existed* on disk, it was *valid*.
+
+---
+
+### How to modify the script for reliability
+
+To prevent this from killing a 9-hour run again, you should implement **Atomic Writes**, **Pre-validation**, and **Graceful Skipping**.
+
+#### 1. Use `h5py.is_hdf5()` to validate
+Before attempting to open a file for merging, check if it is actually a valid HDF5 file.
+
+```python
+import h5py
+import os
+
+# Inside your main() or merge function:
+for worker_file in worker_files:
+    if not os.path.exists(worker_file):
+        print(f"CRITICAL: {worker_file} is missing!")
+        continue
+        
+    if not h5py.is_hdf5(worker_file):
+        print(f"CRITICAL: {worker_file} is corrupted or empty (invalid HDF5 signature).")
+        # Decide here: do you want to stop or just skip this one?
+        raise ValueError(f"Corrupted worker file detected: {worker_file}") 
+
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... perform merging ...
+```
+
+#### 2. Implement "Atomic Writes" in the Worker
+Modify the code where the **worker** saves its file. Instead of writing directly to `result.h5`, write to a temporary name and rename it only when finished. Renaming is an atomic operation in Linux.
+
+```python
+# Inside the worker function:
+temp_name = f"{final_name}.tmp"
+try:
+    with h5py.File(temp_name, 'w') as f:
+        # ... write all data ...
+        f.flush()
+    
+    # Only rename if writing was 100% successful
+    os.rename(temp_name, final_name)
+except Exception as e:
+    if os.path.exists(temp_name):
+        os.remove(temp_name)
+    raise e
+```
+
+#### 3. Add a "Health Check" before merging
+Before you start the heavy merge process, run a quick loop to verify all expected files are healthy.
+
+```python
+def verify_all_workers(worker_list):
+    corrupted = []
+    missing = []
+    for f in worker_list:
+        if not os.path.exists(f):
+            missing.append(f)
+        elif not h5py.is_hdf5(f):
+            corrupted.append(f)
+    return missing, corrupted
+
+# In main:
+missing, corrupted = verify_all_workers(all_expected_files)
+if missing or corrupted:
+    print(f"Found {len(missing)} missing and {len(corrupted)} corrupted files.")
+    # Stop the script here before it wastes time trying to merge
+    sys.exit(1) 
+```
+
+---
+
+### How to recover your missing data right now
+
+Since you ran for 9 hours and only **one** file is bad, you don't need to restart from scratch.
+
+1.  **Identify the culprit:** Run this snippet in a terminal/python shell in your directory:
+    ```python
+    import h5py
+    import glob
+    import os
+    for f in glob.glob("path/to/worker_files/*.h5"):
+        if not h5py.is_hdf5(f):
+            print(f"CORRUPTED: {f} (Size: {os.path.getsize(f)} bytes)")
+    ```
+2.  **Delete the corrupted file:** Once you find the one that is 0 bytes or invalid, delete it.
+3.  **Re-run only that seed:** Figure out which `farm_type` and `seed` that file corresponded to and run the script for just that specific missing piece.
+4.  **Manual Merge:** Once that one file is fixed, modify your `precompute_farm_layouts.py` to **skip the optimization phase** and go straight to the **merge phase**.
+
+### Summary of suggested script logic
+Modify your `main()` to look like this:
+
+1.  **Phase 1 (Optimization):** Check if `output_file` exists for each seed. If it does and `h5py.is_hdf5()` is true, skip it. (This makes your script **resumable**).
+2.  **Phase 2 (Validation):** Loop through all expected worker files. If any are invalid, crash immediately with a clear error message.
+3.  **Phase 3 (Merging):** Only start the merge once all 3000 files pass the `is_hdf5` check.

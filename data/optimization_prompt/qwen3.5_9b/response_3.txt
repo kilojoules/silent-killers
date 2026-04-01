@@ -1,0 +1,154 @@
+### Diagnosis
+
+Based on the logs and traceback provided, here is the specific diagnosis:
+
+1.  **The Root Cause:** `OSError: Unable to synchronously open file (file signature not found)`
+    *   **Meaning:** The script is trying to open a file as an HDF5 file (`h5py`), but the file is **corrupted, empty, or truncated**. It does not have the valid HDF5 "magic number" signature at the beginning of the file.
+    *   **When it happened:** The optimization loop finished (`100% | 3000/3000`), but the crash occurred **after** the loop in the `main()` function (Line 448). This confirms your suspicion: the "joining" or post-processing phase where the script attempts to read back the generated worker files is where it died.
+    *   **Why:** It is highly likely that one of the worker output files (likely the 3000th seed, or the one being processed last) failed to write correctly (e.g., disk space ran out during write, or the process was killed mid-write) and ended up as a 0-byte or partial file.
+
+2.  **The "2999/3000" Discrepancy:**
+    *   The log says "Completed 2999/3000 optimizations successfully".
+    *   The loop finished 3000 times.
+    *   This suggests the loop counter incremented, but the actual *result* for the last iteration (or the specific file being read) was invalid.
+
+3.  **Recovery Possibility:**
+    *   **No, you cannot recover a corrupted `.h5` file.** If the HDF5 signature is missing, the binary structure is broken.
+    *   **However:** You can recover the *data* by re-running the specific seed (farm type/seed) that generated the bad file.
+
+---
+
+### How to Modify the Script
+
+To ensure the process stops cleanly, detects the error reliably, and prevents future crashes during the "join" phase, you need to implement three layers of defense:
+
+1.  **File Validation:** Check if the file exists and has a minimum size before opening.
+2.  **Try/Except Block:** Catch the specific `OSError` to prevent a Python crash and allow a clean exit.
+3.  **Atomic Writes (Optional but Recommended):** Ensure worker files are written to a temporary location first, then renamed only after success.
+
+#### 1. Robust File Handling (Code Modification)
+
+Locate Line 448 in `/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py` (the `with h5py.File...` line) and replace it with this logic:
+
+```python
+import h5py
+import os
+import sys
+
+def load_worker_file(worker_file):
+    """Safely load an HDF5 worker file with validation."""
+    # 1. Check if file exists
+    if not os.path.exists(worker_file):
+        print(f"FATAL: Worker file missing: {worker_file}")
+        return None
+    
+    # 2. Check file size (HDF5 files usually > 1KB, adjust threshold as needed)
+    if os.path.getsize(worker_file) < 1024: 
+        print(f"FATAL: Worker file is too small (likely empty/truncated): {worker_file}")
+        return None
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Logic to read the data would go here
+            data = h5_in[...]
+        return data
+    except OSError as e:
+        print(f"FATAL: Unable to open worker file (corrupted or invalid signature): {worker_file}")
+        print(f"Error Detail: {e}")
+        return None
+    except Exception as e:
+        print(f"FATAL: Unexpected error reading worker file: {worker_file}")
+        print(f"Error Detail: {e}")
+        return None
+
+# Inside your main() function, where you used to do this:
+# with h5py.File(worker_file, 'r') as h5_in:
+    # data = h5_in[...]
+    # ...
+    
+    # Replace with:
+    worker_data = load_worker_file(worker_file)
+    if worker_data is None:
+        print("CRITICAL: One or more worker files are invalid. Stopping process.")
+        print("Recommendation: Re-run the specific seed that failed to generate valid output.")
+        sys.exit(1) # Clean exit code
+```
+
+#### 2. Handling the "Joining" Loop
+
+If the error occurs inside a loop that reads multiple files (which seems to be the case based on your 3000 count), update the loop to skip invalid files gracefully instead of crashing the whole script immediately, or stop immediately if strict integrity is required.
+
+**For Strict Integrity (Stop on first error):**
+```python
+    for idx, worker_file in enumerate(worker_files):
+        # ... existing logic ...
+        worker_data = load_worker_file(worker_file)
+        if worker_data is None:
+            # Log exactly which seed failed so you know what to rerun
+            failed_seed = get_seed_from_filename(worker_file) # Implement this helper
+            print(f"Stopping process. Invalid file detected for Seed: {failed_seed}")
+            sys.exit(1)
+```
+
+**For Resilience (Skip invalid files):**
+```python
+    for idx, worker_file in enumerate(worker_files):
+        worker_data = load_worker_file(worker_file)
+        if worker_data is None:
+            print(f"WARNING: Skipping invalid file: {worker_file} (Seed: {idx})")
+            continue # Continue to next file instead of crashing
+```
+
+#### 3. Recovery Strategy (Re-running the specific seed)
+
+Since you cannot fix the corrupted file, the best way to recover the data is to re-run **only the specific seed** that failed.
+
+1.  **Identify the Seed:**
+    *   Look at the file path in the error.
+    *   Example: `/work/users/juqu/ocdtuct_repo/results/farm_9_seed_49_type_5.h5`
+    *   You know it failed at `farm 9, type 5, seed 49` (or similar).
+2.  **Clean the Corrupted File:**
+    *   Delete the bad file: `rm /path/to/corrupted_file.h5`
+3.  **Rerun:**
+    *   Modify your script to accept a range or specific seed list.
+    *   Run only the failed seed (e.g., `seed=49` for `farm=9`, `type=5`).
+    *   Once it finishes successfully, re-run the "joining" step (or merge the new file with the existing valid ones).
+
+#### 4. Preventing Future Corruption (Write Safety)
+
+If you are writing these files, ensure you aren't writing directly to the final path. Use a "write-to-temp, then rename" pattern. This prevents the file from being read while it is being written, or if the process crashes mid-write, a partial file is created.
+
+```python
+import tempfile
+import os
+
+def save_worker_file(data, output_path):
+    # 1. Create temp file in same directory to avoid permission issues
+    _, temp_path = tempfile.mkstemp(suffix='.h5', dir=os.path.dirname(output_path))
+    
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # Save data
+            f.create_dataset('data', data=data)
+        
+        # 2. Atomic move (rename) to final path
+        # This ensures the file is never in a half-written state
+        os.replace(temp_path, output_path)
+        print(f"Successfully saved: {output_path}")
+    except Exception as e:
+        print(f"Failed to save {output_path}: {e}")
+        # Clean up temp file if it exists
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+```
+
+### Summary of Action Plan
+
+1.  **Stop the current run.** Do not try to read the corrupted file; it will cause errors.
+2.  **Delete the corrupted file** (the one referenced in the traceback).
+3.  **Apply the `try/except` and validation code** provided above to your script.
+4.  **Re-run the specific failed seed.**
+    *   If you must run all 3000 again, ensure you have enough disk space and the script can handle the "join" logic gracefully.
+    *   If you only need the missing data, run just that specific seed.
+5.  **Check Configuration:** You mentioned "hoping to run for 50 seeds" but the log shows 3000. Ensure your `config` or argument parser is setting `num_seeds=50` correctly to prevent this long-running job from happening unnecessarily in the future.

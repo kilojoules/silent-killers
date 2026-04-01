@@ -1,0 +1,337 @@
+This is a classic error pattern in multiprocessing or distributed computing workflows, especially when dealing with output files.
+
+### Diagnosis of the Issue
+
+1.  **Root Cause: Silent Worker Failure & Invalid HDF5 File:**
+    *   The core error is `OSError: Unable to synchronously open file (file signature not found)` when `h5py` tries to open `worker_file`. This error means the file *exists* on disk, but its contents are not a valid HDF5 format. It's either empty, truncated, corrupted, or contains some other non-HDF5 data.
+    *   The most likely reason for this is that *one of your worker processes failed to complete its task successfully or crashed prematurely*. When it failed, it either:
+        *   Did not write any output file.
+        *   Wrote an empty file.
+        *   Wrote a partially complete or corrupted file before crashing.
+    *   The main script, which appears to be collecting and joining these worker files, then tried to open this specific invalid `worker_file`.
+
+2.  **Evidence from the Log:**
+    *   `INFO:mp_main:Successfully optimized farm 9, type 4, seed 24`
+    *   `INFO:mp_main:Successfully optimized farm 9, type 5, seed 49`
+    *   `INFO:mp_main:Successfully optimized farm 9, type 5, seed 39`
+        *   These indicate successful completion of *some* worker tasks.
+    *   `Optimizing layouts: 100%|█████████▉| 2986/3000 [...]`
+        *   The progress bars show that tasks were being processed.
+    *   `130 possible points, 50 wt, 2.6 points pr wt, 80(62%) unused points` (repeated many times)
+        *   These lines appear *after* the progress bars finish and before the traceback. This strongly suggests that the main process *successfully processed* many valid worker files (printing these statistics) before encountering the problematic one.
+    *   `INFO:main:Completed 2999/3000 optimizations successfully`
+        *   **This is the smoking gun.** It explicitly states that 2999 out of 3000 expected optimizations were successful. This means *exactly one* worker file is problematic. The script probably counts "success" as the worker process exiting without an explicit error *known to the main process*, or perhaps just the existence of a file, but not necessarily its validity.
+    *   `File "/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py", line 448, in main with h5py.File(worker_file, 'r') as h5_in:`
+        *   Confirms the error occurs during the "joining operation" (aggregation of results from `worker_file`s).
+
+3.  **Why it's not detected earlier:**
+    *   The multiprocessing framework might be designed to let workers run independently. If a worker crashes or raises an unhandled exception, it might simply terminate without the main process immediately realizing, or its standard error output might not be directly captured by the main process in a way that causes an immediate halt.
+    *   The main process only tries to *read* the output files *after* all (or most) workers have finished, leading to a late detection.
+
+### How to Modify the Script for Reliable Error Detection and Clean Stops
+
+The goal is to prevent the main process from continuing if a worker fails or produces an invalid output.
+
+Here's a strategy:
+
+1.  **Robust Worker Error Handling:**
+    *   Wrap the worker's core logic in a `try...except` block.
+    *   If an exception occurs, log it thoroughly (including stack trace) and *ensure no invalid output file is left behind*. Delete any partially written file.
+    *   Crucially, the worker function should **signal failure** back to the main process.
+
+2.  **Main Process: Immediate Worker Failure Detection:**
+    *   Use a multiprocessing framework that allows easy detection of worker exceptions (e.g., `concurrent.futures.ProcessPoolExecutor` in Python, which re-raises exceptions from `future.result()`).
+    *   Monitor worker results as they complete. If any worker signals failure or raises an exception, the main process should stop immediately and cleanly.
+
+3.  **Main Process: Output File Validation:**
+    *   Even if a worker reports success, add a final validation step for its output file *before* attempting to merge it. This catches cases where the file might be valid but somehow corrupted externally, or if the worker's "success" logic is flawed.
+
+#### Proposed Modifications (Conceptual Code)
+
+Let's assume your script uses `multiprocessing.Pool` or `concurrent.futures.ProcessPoolExecutor`.
+
+**1. Modify the Worker Function:**
+
+```python
+import h5py
+import os
+import logging
+import traceback
+
+# Setup logging for workers (optional, but good for debugging)
+# In a real script, this might be configured once at the start of the script
+# and then inherited by workers, or re-configured in each worker if needed.
+# For simplicity, let's assume a basic setup or that logging is handled.
+
+def worker_optimize_layout(task_args):
+    """
+    Performs a single layout optimization and saves to an HDF5 file.
+    Returns the path to the output file on success, or raises an exception on failure.
+    """
+    farm_id, type_id, seed, output_file_path = task_args # Example arguments
+
+    try:
+        logging.info(f"Worker started: farm {farm_id}, type {type_id}, seed {seed}")
+        # --- Core Optimization Logic Here ---
+        # This is where your actual optimization code runs
+        # e.g., result_data = perform_optimization(farm_id, type_id, seed)
+
+        # Simulate a potential failure for demonstration
+        # if seed == 42:
+        #     raise ValueError("Simulated error for seed 42")
+
+        # Ensure the directory exists
+        os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
+
+        # Save results to HDF5
+        with h5py.File(output_file_path, 'w') as hf:
+            # Save your actual data
+            hf.create_dataset('farm_id', data=farm_id)
+            hf.create_dataset('type_id', data=type_id)
+            hf.create_dataset('seed', data=seed)
+            # Add a completion flag/attribute
+            hf.attrs['status'] = 'completed_successfully'
+            # ... write other results ...
+
+        logging.info(f"Worker completed: farm {farm_id}, type {type_id}, seed {seed} -> {output_file_path}")
+        return output_file_path # Return the path on success
+
+    except Exception as e:
+        error_message = f"Error in worker for farm {farm_id}, type {type_id}, seed {seed}: {e}"
+        logging.error(error_message, exc_info=True) # Log full traceback
+        
+        # Crucial: Clean up any partially written file
+        if os.path.exists(output_file_path):
+            logging.warning(f"Removing partial/corrupted output file: {output_file_path}")
+            os.remove(output_file_path)
+            
+        # Re-raise the exception so the main process can catch it
+        raise
+```
+
+**2. Modify the Main Process (`main` function):**
+
+```python
+import concurrent.futures # Recommended for better error handling
+import sys
+import logging
+import os
+import h5py # For validation
+
+# Configure logging at the start of your script
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("precompute_layouts.log"),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger('main')
+mp_logger = logging.getLogger('mp_main') # For messages from workers if they also use logging
+
+def main():
+    # ... (Your existing setup for parameters, number of seeds, etc.) ...
+    num_farms = 10
+    num_types = 6
+    num_seeds = 50 # You wanted 50 seeds
+    
+    all_tasks = []
+    expected_output_files = [] # Keep track of all expected files
+    output_dir = "worker_output_files" # Directory for worker outputs
+    os.makedirs(output_dir, exist_ok=True)
+
+    for farm_id in range(num_farms):
+        for type_id in range(num_types):
+            for seed in range(num_seeds):
+                # Construct a unique output file path for each task
+                output_file_path = os.path.join(output_dir, f"farm_{farm_id}_type_{type_id}_seed_{seed}.h5")
+                all_tasks.append((farm_id, type_id, seed, output_file_path))
+                expected_output_files.append(output_file_path)
+
+    total_optimizations = len(all_tasks)
+    logger.info(f"Starting {total_optimizations} optimizations using ProcessPoolExecutor...")
+
+    completed_optimizations = 0
+    successful_worker_files = [] # To store paths of successfully generated files
+
+    # Use ProcessPoolExecutor for robust error handling
+    # max_workers=None uses os.cpu_count()
+    with concurrent.futures.ProcessPoolExecutor() as executor:
+        # Submit all tasks and get Future objects
+        futures = {executor.submit(worker_optimize_layout, task_args): task_args for task_args in all_tasks}
+
+        # Iterate as futures complete, catching exceptions immediately
+        for future in concurrent.futures.as_completed(futures):
+            task_args = futures[future]
+            try:
+                # .result() will re-raise any exception that occurred in the worker
+                output_path = future.result()
+                successful_worker_files.append(output_path)
+                completed_optimizations += 1
+                # Update progress bar or log success
+                logger.info(f"Completed {completed_optimizations}/{total_optimizations} tasks. Last: {output_path}")
+            except Exception as e:
+                # A worker failed! Log and exit cleanly.
+                logger.critical(f"FATAL: A worker process failed for task {task_args}. Error: {e}")
+                logger.critical("Aborting further processing due to worker failure.")
+                # The executor will try to shut down workers.
+                sys.exit(1) # Exit with an error code
+
+    logger.info(f"All worker processes finished. {completed_optimizations}/{total_optimizations} tasks reported success.")
+
+    # --- Step 3: Post-processing and Aggregation ---
+    logger.info("Starting final validation and aggregation of worker files...")
+    
+    final_results = []
+    invalid_files_found = []
+
+    # Iterate through ALL expected files for final validation
+    for worker_file_path in expected_output_files:
+        if not os.path.exists(worker_file_path):
+            logger.error(f"Validation Error: Expected worker file not found: {worker_file_path}")
+            invalid_files_found.append(worker_file_path)
+            continue
+        if os.path.getsize(worker_file_path) == 0:
+            logger.error(f"Validation Error: Worker file is empty: {worker_file_path}")
+            invalid_files_found.append(worker_file_path)
+            continue
+
+        try:
+            with h5py.File(worker_file_path, 'r') as h5_in:
+                # Check for the 'status' attribute as an extra verification
+                if h5_in.attrs.get('status') != 'completed_successfully':
+                    logger.error(f"Validation Error: Worker file {worker_file_path} is not marked as 'completed_successfully'.")
+                    invalid_files_found.append(worker_file_path)
+                    continue
+
+                # --- Your existing aggregation logic goes here ---
+                # e.g., result = h5_in['some_dataset'][()]
+                # final_results.append(result)
+                # print(f"130 possible points, 50 wt, 2.6 points pr wt, 80(62%) unused points for {worker_file_path}")
+                pass # Replace with actual aggregation
+        except OSError as e:
+            logger.error(f"Validation Error: Worker file {worker_file_path} is corrupted or not a valid HDF5 file: {e}")
+            invalid_files_found.append(worker_file_path)
+        except Exception as e:
+            logger.error(f"Validation Error: Unexpected error processing file {worker_file_path}: {e}", exc_info=True)
+            invalid_files_found.append(worker_file_path)
+
+    if invalid_files_found:
+        logger.critical(f"FATAL: Detected {len(invalid_files_found)} invalid worker files during aggregation. Aborting process.")
+        for f in invalid_files_found:
+            logger.critical(f"  Invalid file: {f}")
+        sys.exit(1) # Exit with an error code if any files are bad
+    else:
+        logger.info(f"All {len(expected_output_files)} worker files validated successfully.")
+        # Continue with actual final aggregation/saving of final_results if needed
+        logger.info("Final aggregation completed successfully.")
+
+if __name__ == '__main__':
+    main()
+```
+
+#### Key Changes Explained:
+
+1.  **`worker_optimize_layout` Function:**
+    *   **`try...except` block:** Catches *any* exception that might occur during the optimization or file writing.
+    *   **`logging.error(..., exc_info=True)`:** Logs the full traceback of the error, which is invaluable for debugging.
+    *   **`os.remove(output_file_path)`:** *Crucial for clean-up*. If an error occurs, any partially written or invalid HDF5 file is deleted. This ensures the main process doesn't encounter a malformed file later.
+    *   **`raise`:** Re-raises the exception. `concurrent.futures.ProcessPoolExecutor` (and `Pool.apply_async().get()`) will catch this and re-raise it in the main thread.
+    *   **`hf.attrs['status'] = 'completed_successfully'`:** An optional but good practice. You can write a success flag *inside* the HDF5 file itself. This provides an additional layer of verification during the final aggregation.
+
+2.  **`main` Function:**
+    *   **`concurrent.futures.ProcessPoolExecutor`:** This is generally preferred over `multiprocessing.Pool` for its simpler API and better handling of results and exceptions (especially with `as_completed` and `future.result()`).
+    *   **`futures = {executor.submit(...): task_args for ...}`:** Submits all tasks to the executor. We store `task_args` along with the `Future` object to identify which task failed.
+    *   **`for future in concurrent.futures.as_completed(futures):`:** This loop processes results as soon as they are available, not necessarily in the order they were submitted.
+    *   **`future.result()`:** This is where exceptions from the worker are re-raised in the main process.
+    *   **Immediate `sys.exit(1)` on worker failure:** If any worker raises an exception, the main process logs a critical error and exits immediately. This stops the entire pipeline cleanly and prevents wasting resources on a doomed run.
+    *   **`expected_output_files` list:** The main process now keeps a complete list of *all* files that *should* have been generated.
+    *   **Post-processing Validation Loop:**
+        *   After all workers have finished (or the process has exited due to a worker failure), this loop explicitly checks *every expected output file*.
+        *   It checks for existence, non-zero size, and attempts to open it with `h5py`.
+        *   It also checks the `hf.attrs['status']` if you implemented it in the worker.
+        *   If *any* file fails these checks, it's added to `invalid_files_found`.
+        *   If `invalid_files_found` is not empty, the script logs a critical error and exits. This ensures that even if a worker somehow exited "successfully" but left a bad file, it's caught.
+
+### How to Recover the Missing Data (Current Situation)
+
+Given `INFO:main:Completed 2999/3000 optimizations successfully`, you likely have 2999 valid HDF5 files and exactly one invalid one.
+
+1.  **Identify the Invalid File:**
+    *   You have a list of `farm_id`, `type_id`, `seed` combinations.
+    *   You know the naming convention for your output files (e.g., `farm_9_type_4_seed_24.h5`).
+    *   **Strategy:**
+        1.  Generate a list of *all* expected filenames based on your input parameters (e.g., all combinations of farm, type, seed you intended to run).
+        2.  Get a list of all *actual* files present in your output directory.
+        3.  Compare the two lists. The missing file(s) are the culprits.
+        4.  For files that *do* exist, attempt to open them with `h5py.File` in a simple loop with a `try...except OSError`. The one that fails is your corrupted file.
+
+    ```python
+    import os
+    import h5py
+    
+    output_dir = "path/to/your/worker_output_files" # Replace with actual path
+    
+    # 1. Generate all expected filenames
+    expected_files = set()
+    num_farms = 10 # Adjust based on your actual config
+    num_types = 6  # Adjust based on your actual config
+    num_seeds = 50 # Adjust based on your actual config
+    
+    for farm_id in range(num_farms):
+        for type_id in range(num_types):
+            for seed in range(num_seeds):
+                expected_files.add(os.path.join(output_dir, f"farm_{farm_id}_type_{type_id}_seed_{seed}.h5"))
+
+    # 2. Get actual files present
+    actual_files = set(os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith('.h5'))
+
+    # 3. Find missing files
+    missing_files = expected_files - actual_files
+    if missing_files:
+        print(f"Found {len(missing_files)} missing worker files:")
+        for f in missing_files:
+            print(f"- {f}")
+    else:
+        print("No missing worker files found based on expected vs actual.")
+
+    # 4. Validate existing files
+    corrupted_files = []
+    for fpath in actual_files:
+        if os.path.getsize(fpath) == 0:
+            print(f"WARNING: Empty file found: {fpath}")
+            corrupted_files.append(fpath)
+            continue
+        try:
+            with h5py.File(fpath, 'r') as hf:
+                # Optionally check for your 'status' attribute if you had it
+                # if hf.attrs.get('status') != 'completed_successfully':
+                #     print(f"WARNING: File {fpath} not marked as completed_successfully.")
+                #     corrupted_files.append(fpath)
+                pass # File is valid HDF5
+        except OSError as e:
+            print(f"ERROR: Corrupted HDF5 file found: {fpath} - {e}")
+            corrupted_files.append(fpath)
+        except Exception as e:
+            print(f"ERROR: Unexpected error with file {fpath}: {e}")
+            corrupted_files.append(fpath)
+
+    if corrupted_files:
+        print(f"\nSummary of {len(corrupted_files)} corrupted files:")
+        for f in corrupted_files:
+            print(f"- {f}")
+    else:
+        print("\nAll existing files appear to be valid HDF5.")
+
+    all_invalid_files = list(missing_files) + corrupted_files
+    if all_invalid_files:
+        print("\nYou need to re-run the tasks corresponding to these files.")
+    ```
+
+2.  **Re-run the Failed Task(s):**
+    *   Once you've identified the specific `farm_id`, `type_id`, `seed` combination(s) that led to the invalid file, you can re-run *only those specific tasks*.
+    *   Modify your script's input loop to only process the identified problematic tasks, or manually invoke the worker function for them.
+    *   After re-running, you should have all 3000 valid files and can then perform your joining operation.
+
+By implementing these changes, your script will be much more robust, providing immediate feedback on worker failures and ensuring that only valid data is processed in the aggregation step.

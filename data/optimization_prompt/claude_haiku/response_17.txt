@@ -1,0 +1,192 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files are corrupted** (file signature not found), likely due to:
+
+1. **Incomplete writes** - A worker process crashed/was killed mid-write before flushing the file header
+2. **Race condition during joining** - Multiple processes writing simultaneously without proper locking
+3. **Out of memory/disk space** - Caused truncated file writes
+
+The script completes 2999/3000 optimizations but fails when trying to read back a corrupted worker file during the join phase.
+
+---
+
+# Solution: Robust Error Detection & Recovery
+
+Here's a modified approach:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, timeout=5):
+    """
+    Validate HDF5 file integrity before use.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            _ = list(f.keys())
+        return True, None
+    except (OSError, RuntimeError) as e:
+        return False, f"HDF5 corruption detected: {str(e)}"
+
+def safe_read_worker_file(worker_file, max_retries=3):
+    """
+    Attempt to read worker file with validation and retry logic.
+    """
+    for attempt in range(max_retries):
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        
+        if not is_valid:
+            logger.error(f"Attempt {attempt+1}/{max_retries}: {error_msg}")
+            if attempt == max_retries - 1:
+                raise IOError(f"Worker file validation failed after {max_retries} attempts: {worker_file}")
+            continue
+        
+        try:
+            with h5py.File(worker_file, 'r') as f:
+                return f
+        except Exception as e:
+            logger.error(f"Failed to read file on attempt {attempt+1}: {e}")
+            if attempt == max_retries - 1:
+                raise
+
+def merge_worker_files_safely(worker_files, output_file, skip_corrupted=False):
+    """
+    Merge worker files with error detection and optional recovery.
+    
+    Args:
+        worker_files: List of worker file paths
+        output_file: Output HDF5 file path
+        skip_corrupted: If True, skip corrupted files; if False, halt on error
+    """
+    valid_files = []
+    corrupted_files = []
+    
+    # Step 1: Validate all worker files
+    logger.info(f"Validating {len(worker_files)} worker files...")
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        if is_valid:
+            valid_files.append(worker_file)
+        else:
+            corrupted_files.append((worker_file, error_msg))
+            logger.warning(f"Corrupted: {worker_file} - {error_msg}")
+    
+    # Step 2: Handle corrupted files
+    if corrupted_files:
+        logger.error(f"Found {len(corrupted_files)} corrupted files:")
+        for filepath, error in corrupted_files:
+            logger.error(f"  - {filepath}: {error}")
+        
+        if not skip_corrupted:
+            raise RuntimeError(
+                f"Cannot proceed: {len(corrupted_files)} corrupted worker files. "
+                f"Use skip_corrupted=True to ignore them."
+            )
+        logger.warning(f"Skipping {len(corrupted_files)} corrupted files and continuing...")
+    
+    if not valid_files:
+        raise RuntimeError("No valid worker files found!")
+    
+    logger.info(f"Proceeding with {len(valid_files)}/{len(worker_files)} valid files")
+    
+    # Step 3: Merge valid files
+    with h5py.File(output_file, 'w') as h5_out:
+        for i, worker_file in enumerate(valid_files):
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    for key in h5_in.keys():
+                        h5_in.copy(key, h5_out)
+                logger.info(f"Merged file {i+1}/{len(valid_files)}: {worker_file}")
+            except Exception as e:
+                logger.error(f"Error merging {worker_file}: {e}")
+                if not skip_corrupted:
+                    raise
+    
+    return len(valid_files), len(corrupted_files)
+
+# Modified main function
+def main():
+    # ... your existing code ...
+    
+    # Replace the joining section with:
+    logger.info("Starting merge phase with validation...")
+    
+    worker_files = [
+        f"{temp_dir}/worker_{seed}.h5" 
+        for seed in range(num_seeds)
+    ]
+    
+    try:
+        valid_count, corrupted_count = merge_worker_files_safely(
+            worker_files,
+            output_file=final_output,
+            skip_corrupted=False  # Set to True to skip corrupted files
+        )
+        logger.info(f"Merge complete: {valid_count} files merged, {corrupted_count} skipped")
+    except RuntimeError as e:
+        logger.critical(f"Merge failed: {e}")
+        logger.info("Recovery options:")
+        logger.info("1. Check disk space and worker process logs")
+        logger.info("2. Manually inspect worker files with: h5py.File(path, 'r')")
+        logger.info("3. Re-run with skip_corrupted=True to use valid files only")
+        raise
+```
+
+---
+
+# Prevention Strategies
+
+Add these to your worker process:
+
+```python
+def safe_worker_write(worker_file, data):
+    """Write with atomic operations to prevent corruption."""
+    temp_file = worker_file + ".tmp"
+    
+    try:
+        # Write to temporary file first
+        with h5py.File(temp_file, 'w') as f:
+            for key, value in data.items():
+                f.create_dataset(key, data=value)
+        
+        # Atomic rename (won't corrupt if interrupted)
+        os.replace(temp_file, worker_file)
+        logger.info(f"Successfully wrote: {worker_file}")
+    except Exception as e:
+        logger.error(f"Failed to write worker file: {e}")
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
+```
+
+---
+
+# Recovery from Your Backup Files
+
+If you have `.backup` or `.bak` files:
+
+```python
+def recover_from_backup(corrupted_file):
+    """Restore from backup if available."""
+    backup_file = corrupted_file + ".backup"
+    if os.path.exists(backup_file):
+        shutil.copy2(backup_file, corrupted_file)
+        logger.info(f"Recovered {corrupted_file} from backup")
+        return True
+    return False
+```
+
+**Can you share what those backup files are?** That might allow partial recovery of the 50th seed's data.

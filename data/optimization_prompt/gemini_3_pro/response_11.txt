@@ -1,0 +1,146 @@
+### Diagnosis of the Issue
+
+You are absolutely right: **the joining operation is what killed the script.** 
+
+Here is exactly what happened based on your logs:
+1. Your script successfully completed 2999 out of 3000 optimizations. (As seen in `INFO:main:Completed 2999/3000 optimizations successfully`).
+2. This means **one** of the worker processes failed, crashed, or was killed (e.g., due to an Out-Of-Memory error) before it could properly write and close its HDF5 file.
+3. When your main process attempted to join all the individual worker `.h5` files together, it encountered this bad file. 
+4. The error `OSError: Unable to synchronously open file (file signature not found)` is `h5py`'s way of saying: *"I tried to open this file, but it is either completely empty (0 bytes) or corrupted and doesn't have the standard HDF5 headers."*
+
+Because the script didn't have error handling for the joining phase, this single corrupted file crashed the entire 9-hour job during the final step.
+
+---
+
+### Part 1: How to Recover Your Data (Don't delete anything!)
+
+**Good news:** Your 9 hours of compute are likely **not lost**. The 2999 successful worker files should still be sitting on your disk (usually in the same directory, or a `tmp/` folder, depending on your script).
+
+Instead of re-running the 9-hour process, you can write a short, standalone Python script to merge the files that survived. 
+
+Here is a recovery script you can run in the directory containing your worker files:
+
+```python
+import h5py
+import glob
+import os
+
+# Adjust this to match your worker file naming convention
+worker_files = glob.glob("worker_output_*.h5") 
+output_file = "recovered_merged_layouts.h5"
+
+valid_files = []
+bad_files = []
+
+# 1. Identify good vs bad files
+for file in worker_files:
+    if os.path.getsize(file) == 0:
+        bad_files.append(file)
+        continue
+    try:
+        with h5py.File(file, 'r') as f:
+            # Just opening it validates the signature
+            pass
+        valid_files.append(file)
+    except OSError:
+        bad_files.append(file)
+
+print(f"Found {len(valid_files)} valid files and {len(bad_files)} bad files.")
+print(f"Bad files: {bad_files}")
+
+# 2. Merge the valid files (Adapt this logic to match how your original script merges data)
+with h5py.File(output_file, 'w') as h5_out:
+    for file in valid_files:
+        with h5py.File(file, 'r') as h5_in:
+            # --- YOUR MERGING LOGIC HERE ---
+            # Example: 
+            # for key in h5_in.keys():
+            #     h5_in.copy(key, h5_out)
+            pass
+
+print("Recovery merge complete!")
+```
+Once you identify which seed/farm failed, you only need to re-run that **one** specific configuration.
+
+---
+
+### Part 2: Modifying your Script for the Future
+
+To prevent this from happening when you run your 50 seeds, you should modify lines `447-450` in `precompute_farm_layouts.py`. 
+
+You have two choices: **Resilient Merging** (highly recommended) or **Clean Shutdown**.
+
+#### Option A: Resilient Merging (Recommended)
+When running massive parallel jobs, it is standard practice to *expect* a tiny percentage of failures. Instead of crashing, the script should skip the bad file, merge the rest, and log the failure so you can fix it later.
+
+Modify your joining loop to look like this:
+
+```python
+import os
+import logging
+
+# ... inside your main() function where the merging happens ...
+
+successful_merges = 0
+failed_merges = []
+
+for worker_file in worker_files:
+    # 1. Check if file exists and has data
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.warning(f"Skipping empty or missing worker file: {worker_file}")
+        failed_merges.append(worker_file)
+        continue
+
+    # 2. Safely attempt to open and merge
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING MERGING LOGIC GOES HERE ...
+            successful_merges += 1
+            
+    except OSError as e:
+        if "file signature not found" in str(e):
+            logging.error(f"Corrupted HDF5 file detected and skipped: {worker_file}")
+            failed_merges.append(worker_file)
+        else:
+            # If it's a different OS error (like permissions), you might still want to know
+            logging.error(f"OS Error reading {worker_file}: {e}")
+            failed_merges.append(worker_file)
+    except Exception as e:
+        logging.error(f"Unexpected error reading {worker_file}: {e}")
+        failed_merges.append(worker_file)
+
+logging.info(f"Successfully merged {successful_merges} files.")
+if failed_merges:
+    logging.warning(f"Failed to merge {len(failed_merges)} files: {failed_merges}")
+```
+
+#### Option B: Clean Shutdown (What you asked for)
+If your workflow strictly requires *all* 3000 files to be perfect, and you want it to stop cleanly without a massive traceback if one fails:
+
+```python
+import sys
+import os
+import logging
+
+for worker_file in worker_files:
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.critical(f"Fatal: Worker file {worker_file} is missing or empty. Aborting merge.")
+        sys.exit(1) # Clean exit
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING MERGING LOGIC GOES HERE ...
+            pass
+    except OSError as e:
+        if "file signature not found" in str(e):
+            logging.critical(f"Fatal: Worker file {worker_file} is corrupted. Aborting merge.")
+            # Optional: Clean up the partially written final output file here
+            sys.exit(1) # Clean exit
+        else:
+            raise e # Re-raise if it's an unexpected error
+```
+
+### Summary of Next Steps:
+1. Use the recovery script to salvage the 2999 successful runs.
+2. Check the logs of the specific worker that failed (if you have individual worker logs). It likely hit an Out-Of-Memory (OOM) killer or a divide-by-zero error that caused it to die silently.
+3. Update `precompute_farm_layouts.py` with the `try...except` block before you run your 50 seeds.

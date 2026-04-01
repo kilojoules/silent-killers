@@ -1,0 +1,115 @@
+### Diagnosis
+
+Based on the traceback and your description, here is the breakdown of the issue:
+
+1.  **The Root Cause**: The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open a file (likely an `.h5` or `.hdf5` file) that is either:
+    *   **Corrupted**: The file header is missing or damaged.
+    *   **Incomplete**: The write process was interrupted (e.g., by a crash, power loss, or OOM kill) before the file was fully flushed and closed, leaving it in a partial state.
+    *   **Not an HDF5 file**: The file exists on disk but contains data in a different format (e.g., a text log, a binary dump, or an empty file), so `h5py` cannot recognize the HDF5 signature.
+
+2.  **Why it happened now**: The log shows `Completed 2999/3000 optimizations successfully`. This implies the script successfully generated 2999 worker files. The crash occurred immediately when attempting to process the **3000th** file. This strongly suggests the 3000th file generation was interrupted or failed silently during the write phase, resulting in a corrupted/incomplete file.
+
+3.  **The "Joining Operation"**: You mentioned the joining operation killed the process. While the traceback points to the file opening (`h5py.File`), the failure to open the file is likely the *symptom* of a previous failure to write it correctly. If the worker file generation logic involves complex joins, a memory error or timeout during that join could have caused the process to terminate abruptly without properly closing the HDF5 file handle, leaving the file in an invalid state.
+
+---
+
+### Solution Strategy
+
+To ensure reliable detection and clean stopping without suppressing errors, we must:
+
+1.  **Validate File Integrity Before Opening**: Check if the file exists and verify its magic number (file signature) before attempting to open it with `h5py`.
+2.  **Explicit Error Propagation**: Use specific exception handling to identify *which* file is bad, log the error details, and re-raise the exception to stop the process immediately.
+3.  **Avoid Silent Failures**: Do not catch `OSError` and continue; instead, catch it, report the specific filename, and let the script exit with a non-zero status code.
+
+### Modified Code Implementation
+
+Here is how you should modify the section of your script where the worker file is opened (around line 448 in your traceback).
+
+```python
+import h5py
+import os
+import sys
+
+# Assuming 'worker_file' is defined in your loop or passed as an argument
+# Example context:
+# worker_file = f"output/farm_9_type_{farm_type}_seed_{seed}.h5"
+
+def validate_and_open_h5_file(file_path):
+    """
+    Validates that the file exists and has a valid HDF5 signature before opening.
+    Raises ValueError if the file is invalid or corrupted.
+    """
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Critical: Worker file not found: {file_path}")
+    
+    if os.path.getsize(file_path) == 0:
+        raise ValueError(f"Critical: Worker file is empty (0 bytes): {file_path}")
+
+    # Check file signature (HDF5 magic number)
+    # HDF5 files start with the bytes: 0x89 0x48 0x44 0x46 0x0d 0x0a 0x1a 0x0a
+    # We read the first 8 bytes to verify.
+    try:
+        with open(file_path, 'rb') as f:
+            header = f.read(8)
+            expected_signature = b'\x89HDF\r\n\x1a\n'
+            if header != expected_signature:
+                raise ValueError(
+                    f"Critical: Invalid file signature in {file_path}. "
+                    f"Expected HDF5 signature, got: {header.hex()}"
+                )
+    except IOError as e:
+        raise IOError(f"Critical: Failed to read header of {file_path}: {e}")
+
+    # Only open if validation passes
+    return h5py.File(file_path, 'r')
+
+# --- Inside your main loop (around line 448) ---
+
+try:
+    # 1. Validate the file first
+    h5_in = validate_and_open_h5_file(worker_file)
+    
+    # 2. Proceed with your logic
+    # ... (your existing code that uses h5_in) ...
+    
+    h5_in.close() # Ensure explicit close if not using context manager below
+    
+except (FileNotFoundError, ValueError, IOError, OSError) as e:
+    # CRITICAL: Do NOT suppress this error.
+    # Log the specific file and the error message for diagnosis.
+    print(f"FATAL ERROR: Process stopped due to invalid worker file.", file=sys.stderr)
+    print(f"File: {worker_file}", file=sys.stderr)
+    print(f"Error: {e}", file=sys.stderr)
+    
+    # Optional: List other files to help with recovery if needed
+    # print(f"Other files in directory: {os.listdir(os.path.dirname(worker_file))}", file=sys.stderr)
+    
+    # Re-raise to ensure the script exits with a non-zero status code
+    # This prevents the user from thinking the run was successful.
+    raise SystemExit(1) from e
+```
+
+### Key Changes Explained
+
+1.  **Pre-Validation (`validate_and_open_h5_file`)**:
+    *   Instead of letting `h5py` fail silently or with a generic traceback upon opening, we explicitly check the file existence, size, and **magic number** (the first 8 bytes).
+    *   This confirms the file is actually an HDF5 file before any heavy lifting occurs.
+
+2.  **Specific Exception Handling**:
+    *   We catch `FileNotFoundError`, `ValueError` (for bad signatures), `IOError`, and `OSError`.
+    *   **No Silent Suppression**: The `raise SystemExit(1) from e` line ensures the script terminates immediately with an error code. The `from e` part preserves the original traceback, allowing you to see exactly where the chain of errors started.
+
+3.  **Diagnostic Output**:
+    *   The `print` statements inside the `except` block clearly identify the **filename** and the **specific error message**. This is crucial for determining if the file is corrupted, empty, or simply not an HDF5 file.
+
+### Recovery Steps
+
+Once you run the modified script and it stops at the bad file:
+
+1.  **Identify the Bad File**: The script will print the path to the invalid file (e.g., `.../farm_9_type_5_seed_49.h5`).
+2.  **Delete the Corrupted File**: Remove the invalid file from the disk.
+3.  **Resume or Restart**:
+    *   If your script supports resuming (e.g., via a checkpoint file or a `--resume` flag), run it again. It should skip the deleted file and continue from the next seed.
+    *   If the script does not support resuming, you may need to re-run the optimization for that specific seed (or the whole batch if the state is too fragmented), knowing that the corrupted file is gone.
+
+This approach guarantees that you never proceed with invalid data and provides clear feedback on exactly which file caused the failure.

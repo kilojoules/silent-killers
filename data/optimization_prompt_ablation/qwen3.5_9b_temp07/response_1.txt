@@ -1,0 +1,151 @@
+### Diagnosis
+
+**Root Cause:**
+The error `OSError: Unable to synchronously open file (file signature not found)` occurs when `h5py` attempts to read a file that is either:
+1.  **Not an HDF5 file:** The file might be empty, corrupted, a text log, or a temporary file left over from a previous crash.
+2.  **Corrupted:** The file header is missing or damaged.
+3.  **Deleted/Moved:** The file path points to a location where the file no longer exists (though usually, this raises `FileNotFoundError`, `file signature not found` specifically implies the file exists but has invalid content).
+
+**Why it happened now:**
+Your script successfully processed 2999 seeds. The crash happened on the **3000th iteration**. This strongly suggests that the loop logic iterates 3000 times regardless of whether the previous 2999 succeeded or if a specific worker file became invalid mid-process. The error propagates because the `main()` function likely lacks a mechanism to abort cleanly upon detecting invalid output files from a worker process.
+
+**Why "joining" might have killed it:**
+If your script generates these files in parallel (e.g., using `multiprocessing` or `concurrent.futures`) and then joins/concatenates them at the end, a single bad file will fail the entire `h5py.File(...)` operation during the merge phase, even if 2999 files were perfect.
+
+---
+
+### Solution Strategy
+
+To modify the script reliably:
+1.  **Pre-Validation:** Before attempting to open any HDF5 file, verify it is valid.
+2.  **Early Termination:** If a file is invalid, log a specific error, raise the exception immediately to stop the process, and avoid trying to process further seeds that might depend on this data.
+3.  **No Silencing:** Catch specific exceptions to perform validation, then re-raise them with context so the user knows exactly which seed failed.
+
+### Modified Code Logic
+
+Here is how you should modify the section where you open the `worker_file` (likely inside your main loop or the worker function that aggregates results).
+
+#### Option A: If you are opening files sequentially in `main()`
+
+Wrap the file opening in a strict check. If the file is invalid, abort immediately.
+
+```python
+import h5py
+import sys
+
+def validate_and_open_h5(filepath):
+    """
+    Validates that the file is a valid HDF5 file before opening.
+    Raises OSError if the file is corrupted or not an HDF5 file.
+    """
+    # Quick check: ensure file exists and is not empty
+    if not os.path.isfile(filepath):
+        raise FileNotFoundError(f"Worker file not found: {filepath}")
+    
+    if os.path.getsize(filepath) == 0:
+        raise ValueError(f"Worker file is empty (likely corrupted or truncated): {filepath}")
+
+    # Attempt to open with h5py
+    try:
+        with h5py.File(filepath, 'r') as h5_in:
+            # Optional: Verify a known dataset exists to ensure it's not a fake HDF5 file
+            # Example: if you expect a dataset called 'data'
+            # h5_in['data'] 
+            return h5_in
+    except OSError as e:
+        # Re-raise with specific context about the file
+        raise OSError(f"Invalid HDF5 signature or corrupted file: {filepath}. Error: {e}") from e
+    except KeyError:
+        # If the file opens but lacks expected groups/datasets
+        raise ValueError(f"File opened but missing expected structure (dataset not found): {filepath}") from e
+
+# Inside your main loop (around line 448):
+for seed_idx in range(total_seeds):
+    worker_file = f"output/worker_{seed_idx}_farm9_type5.h5" # Example path
+    
+    try:
+        # Use the validation function
+        with validate_and_open_h5(worker_file) as h5_in:
+            # --- Your existing processing logic here ---
+            data = h5_in['dataset_name'] 
+            # Perform optimization/reading
+            process_result(data)
+            
+    except (OSError, ValueError) as e:
+        # CRITICAL: Do NOT silently continue. 
+        # Stop the process cleanly so the user knows exactly which seed failed.
+        print(f"\n{'='*60}")
+        print(f"FATAL ERROR: Process stopped at Seed {seed_idx}")
+        print(f"Reason: {e}")
+        print(f"Please check the file integrity for: {worker_file}")
+        print(f"{'='*60}\n")
+        
+        # Re-raise to ensure the script exits with a non-zero status code
+        raise SystemExit(f"Aborting due to invalid worker file at seed {seed_idx}") from e
+```
+
+#### Option B: If the error happens during a "Joining/Concatenating" phase
+
+If you have a loop that iterates through all files to combine them, the error happens here. You need to validate *before* the join.
+
+```python
+# Pseudo-code for the joining phase
+valid_files = []
+invalid_files = []
+
+print(f"Validating {total_seeds} worker files before joining...")
+
+for i in range(total_seeds):
+    path = f"output/worker_{i}.h5"
+    try:
+        # Pre-validation check
+        with h5py.File(path, 'r') as f:
+            # Verify a key attribute or dataset exists
+            if 'required_dataset' not in f:
+                raise ValueError("Missing required dataset")
+            
+            # If we get here, the file is good
+            valid_files.append(path)
+    except (OSError, ValueError) as e:
+        invalid_files.append((i, path, str(e)))
+        # Log the failure immediately
+        print(f"WARNING: Skipping invalid file for seed {i} ({path}): {e}")
+
+# Check if any files were invalid
+if invalid_files:
+    print("\nCRITICAL: Found invalid worker files. Stopping to prevent data corruption.")
+    print("Invalid files detected:")
+    for idx, path, err in invalid_files:
+        print(f"  - Seed {idx}: {path} ({err})")
+    
+    # Re-raise to stop the script
+    raise RuntimeError(f"Pre-computation failed: {len(invalid_files)} invalid file(s) found. Check logs above.")
+
+# Only proceed with joining if ALL files are valid
+print("All files validated. Proceeding with joining...")
+with h5py.File('final_output.h5', 'w') as f_out:
+    for f_path in valid_files:
+        with h5py.File(f_path, 'r') as f_in:
+            # Safe to copy now
+            f_out.create_dataset('data', data=f_in['data'])
+```
+
+### Key Changes Explained
+
+1.  **Explicit Validation (`validate_and_open_h5`)**: Instead of blindly calling `h5py.File()`, we check file existence, size, and attempt to open it within a controlled block.
+2.  **Specific Exception Handling**: We catch `OSError` and `ValueError` specifically. We do **not** catch broad `Exception`s that might hide unrelated bugs.
+3.  **`raise ... from e`**: This preserves the original traceback. When the new error is raised, Python will show the original `OSError` underneath, making debugging much easier.
+4.  **`SystemExit` or `RuntimeError`**: Instead of silently ignoring the error and continuing to the next seed (which would produce a mix of good and bad data), we raise a fatal error. This ensures:
+    *   The script stops immediately.
+    *   The exit code is non-zero (indicating failure).
+    *   No corrupted data is written to the final output.
+
+### How to Recover Data
+
+Since the script stopped at **Seed 3000** (the very last one), and the error implies the file is unreadable:
+
+1.  **Check Disk Space:** Ensure the disk wasn't full during the write of seed 3000, causing a truncated file.
+2.  **Re-run Seed 3000 Only:** If your script supports re-running specific seeds (e.g., by passing `--start-seed 2999`), run that single seed again.
+3.  **Manual Check:** Look at `output/worker_2999.h5` (or the naming convention for the last seed). If it is 0 bytes, delete it and re-run that specific seed. If the file is non-zero but corrupted, you may need to re-run the entire optimization for that specific farm/seed configuration.
+
+By implementing the validation pattern above, the script will detect the corruption immediately upon file access, report exactly which file is bad, and exit cleanly without attempting to process further or create a corrupted final dataset.

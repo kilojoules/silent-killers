@@ -1,0 +1,258 @@
+Below is an example of a self‐contained Python script that uses Biopython to read a FASTA file of protein sequences, compute pairwise alignment scores (using BLOSUM62), convert the scores into distances, build a neighbor‐joining tree, “bootstrap” the tree (100 replicates) and draw/save both the tree (with bootstrap percentages annotated) as well as printing a summary table of the pairwise scores and distances.
+
+────────────────────────────
+#!/usr/bin/env python3
+"""
+Comparative Genomics Analysis
+
+This script:
+  1. Reads protein sequences from a FASTA file using Bio.SeqIO.
+  2. For every pair of sequences, computes a pairwise alignment score using
+     Bio.Align.PairwiseAligner with the BLOSUM62 substitution matrix.
+  3. Converts alignment scores to distances using:
+         distance = 1 / (1 + score)
+  4. Builds a neighbor-joining (NJ) phylogenetic tree using Bio.Phylo.TreeConstruction.
+  5. Performs a bootstrap analysis (100 replicates) – note:
+     Bootstrap procedures are normally done on multiple sequence alignments.
+     For this demonstration we assume that all sequences are pre‐aligned
+     (i.e. all sequences have exactly the same length) so a “column‐resampling”
+     bootstrap can be performed.
+  6. Saves the final tree in Newick format to output_tree.nwk.
+  7. Plots the tree (with bootstrap values annotated on internal nodes), and
+     saves the plot as phylogeny.png.
+  8. Prints to stdout a summary table listing each sequence pair along with its
+     alignment score and computed distance.
+     
+Before running, please be sure that Biopython and matplotlib are installed.
+You can install them via pip for example:
+    pip install biopython matplotlib
+     
+Usage:
+    python comparative_genomics.py
+     
+Input:
+    sequences.fasta  – FASTA file containing protein sequences (assumed aligned for bootstrapping).
+     
+Output:
+    output_tree.nwk  – Newick tree file.
+    phylogeny.png    – Matplotlib figure of the tree with bootstrap supports.
+"""
+
+import sys, random, os
+from itertools import combinations
+
+from Bio import SeqIO, Phylo
+from Bio.Align import substitution_matrices, PairwiseAligner
+from Bio.Phylo.TreeConstruction import DistanceMatrix, DistanceTreeConstructor
+import matplotlib.pyplot as plt
+
+# -----------------------------
+# Helper functions
+# -----------------------------
+def compute_pairwise_score(seq1, seq2, aligner):
+    """Compute pairwise alignment score between two sequences with the given aligner."""
+    return aligner.score(seq1, seq2)
+
+def build_distance_matrix(names, seq_records, aligner):
+    """
+    For a list of sequence records, compute the pairwise alignment scores and
+    then convert them into distances = 1/(1+score). Returns:
+      - dist_mat: a 2D list (lower triangle required by Bio.Phylo.TreeConstruction.DistanceMatrix)
+      - summaries: list of (name1, name2, score, distance)
+    """
+    n = len(seq_records)
+    matrix = []       # list of lists: row i holds distances between i and j with j>i.
+    summaries = []    # summary table entries
+    for i in range(n):
+        row = []
+        for j in range(i+1, n):
+            score = compute_pairwise_score(seq_records[i].seq, seq_records[j].seq, aligner)
+            distance = 1.0 / (1.0 + score)
+            row.append(distance)
+            summaries.append((seq_records[i].id, seq_records[j].id, score, distance))
+        matrix.append(row)
+    return matrix, summaries
+
+def get_terminal_names(clade):
+    """Return a set of names for all terminal nodes (leaves) under the clade."""
+    return set(term.name for term in clade.get_terminals())
+
+def get_splits(tree, full_name_set):
+    """
+    Return a set of splits found in tree. Each split is represented by a frozenset
+    of terminal names from the smaller partition.
+    (The complementary set is not stored, ensuring that each bipartition is uniquely defined.)
+    The root clade is skipped.
+    """
+    splits = set()
+    for clade in tree.get_nonterminals():
+        # Skip the whole tree (if it contains all terminals)
+        clade_terminals = get_terminal_names(clade)
+        if 0 < len(clade_terminals) < len(full_name_set):
+            # take the smaller of the two complementary sets
+            complement = full_name_set - clade_terminals
+            if len(clade_terminals) > len(complement):
+                split = frozenset(complement)
+            else:
+                split = frozenset(clade_terminals)
+            splits.add(split)
+    return splits
+
+def bootstrap_tree(aln_dict, names, aligner, ncols, n_replicates=100):
+    """
+    Perform bootstrap replicates.
+      – aln_dict: dictionary {id: sequence_string}
+      – names: list of sequence ids in order
+      – ncols: length of alignment columns (all sequences must have same length)
+      – aligner: PairwiseAligner instance (with BLOSUM62 already set)
+      
+    For each bootstrap replicate, resample alignment columns (with replacement)
+    for each sequence, build a distance matrix and create an NJ tree.
+    Returns a list of sets of bootstrap splits (each as a set of frozensets).
+    """
+    bootstrap_splits_list = []
+    constructor = DistanceTreeConstructor()
+    for rep in range(n_replicates):
+        # build bootstrap replicate sequences
+        boot_aln = {}  # id -> bootstrapped sequence string
+        indices = [ random.randrange(ncols) for _ in range(ncols) ]
+        for sid, seq in aln_dict.items():
+            boot_seq = "".join(seq[i] for i in indices)
+            boot_aln[sid] = boot_seq
+
+        # convert boot_aln dict to a list of SeqRecord-like objects.
+        # (We only need the sequence string and id)
+        records = []
+        for sid in names:
+            # create a simple object with attributes "id" and "seq".
+            rec = type("SimpleRecord", (object,), {})()
+            rec.id = sid
+            rec.seq = boot_aln[sid]
+            records.append(rec)
+        # Compute the distance matrix for the bootstrap replicate.
+        boot_matrix, _ = build_distance_matrix(names, records, aligner)
+        dm = DistanceMatrix(names, boot_matrix)
+        try:
+            boot_tree = constructor.nj(dm)
+        except Exception as e:
+            # If construction fails, skip this replicate.
+            continue
+
+        # Get the splits from this bootstrap tree.
+        full_name_set = set(names)
+        splits = get_splits(boot_tree, full_name_set)
+        bootstrap_splits_list.append(splits)
+    return bootstrap_splits_list
+
+def annotate_bootstrap_support(ref_tree, full_name_set, bootstrap_splits_list):
+    """
+    For each internal node (non-root) in the reference tree, compute its bootstrap support
+    value (% of bootstrap replicates that have a matching split) and assign it to the
+    clade.confidence attribute.
+    """
+    n_replicates = len(bootstrap_splits_list)
+    for clade in ref_tree.get_nonterminals():
+        clade_terminals = get_terminal_names(clade)
+        if len(clade_terminals) == len(full_name_set):
+            # skip root (covers full set)
+            continue
+        complement = full_name_set - clade_terminals
+        # define the split as the smaller partition
+        if len(clade_terminals) > len(complement):
+            split = frozenset(complement)
+        else:
+            split = frozenset(clade_terminals)
+        # Count in bootstrap replicates.
+        count = sum(1 for splits in bootstrap_splits_list if split in splits)
+        clade.confidence = (count / n_replicates) * 100.0
+
+# -----------------------------
+# Main script
+# -----------------------------
+def main():
+    # Input and output files
+    input_fasta = "sequences.fasta"
+    output_tree_file = "output_tree.nwk"
+    output_png = "phylogeny.png"
+    
+    if not os.path.exists(input_fasta):
+        sys.exit(f"Input FASTA file '{input_fasta}' not found.")
+    
+    # Read sequences
+    seq_records = list(SeqIO.parse(input_fasta, "fasta"))
+    if len(seq_records) < 3:
+        sys.exit("Need at least three sequences to build a phylogenetic tree.")
+    names = [rec.id for rec in seq_records]
+    
+    # Set up the pairwise aligner with BLOSUM62
+    aligner = PairwiseAligner()
+    aligner.substitution_matrix = substitution_matrices.load("BLOSUM62")
+    # (other parameters such as gap open/extend can be set as desired)
+    
+    # 1 & 2. Compute pairwise alignment scores and distances.
+    distance_data, summary_table = build_distance_matrix(names, seq_records, aligner)
+    
+    # 3. Build the distance matrix and construct the NJ tree.
+    dm = DistanceMatrix(names, distance_data)
+    constructor = DistanceTreeConstructor()
+    try:
+        nj_tree = constructor.nj(dm)
+    except Exception as e:
+        sys.exit(f"Error constructing NJ tree: {e}")
+    
+    # 4. Bootstrap analysis (requires that the sequences are pre-aligned).
+    # Check: all sequences must be of equal length for column resampling.
+    aln_lengths = [len(rec.seq) for rec in seq_records]
+    if len(set(aln_lengths)) != 1:
+        print("Warning: Sequences are not all the same length. Bootstrapping requires aligned sequences. Skipping bootstrap.")
+    else:
+        ncols = aln_lengths[0]
+        # Build an alignment dictionary: {id: sequence string}
+        aln_dict = {rec.id: str(rec.seq) for rec in seq_records}
+        print("Performing bootstrap analysis (100 replicates)...")
+        bs_splits_list = bootstrap_tree(aln_dict, names, aligner, ncols, n_replicates=100)
+        full_name_set = set(names)
+        annotate_bootstrap_support(nj_tree, full_name_set, bs_splits_list)
+    
+    # 5. Save the tree in Newick format:
+    Phylo.write(nj_tree, output_tree_file, "newick")
+    print(f"Tree saved in Newick format to '{output_tree_file}'")
+    
+    # 6. Plot the tree with bootstrap values annotated.
+    # Using Phylo.draw and then saving the matplotlib figure.
+    plt.figure(figsize=(10, 8))
+    # The draw() command will display clade.confidence if defined.
+    Phylo.draw(nj_tree, do_show=False)
+    plt.title("Neighbor Joining Tree (Bootstrap values on internal nodes)")
+    plt.savefig(output_png, dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"Tree plot saved to '{output_png}'")
+    
+    # 7. Print summary table.
+    print("\nSummary Table:")
+    header = f"{'Seq1':<15} {'Seq2':<15} {'Score':>10} {'Distance':>10}"
+    print(header)
+    print("-" * len(header))
+    for s1, s2, score, dist in summary_table:
+        print(f"{s1:<15} {s2:<15} {score:10.2f} {dist:10.4f}")
+        
+if __name__ == '__main__':
+    main()
+    
+────────────────────────────
+
+Explanation of key parts:
+
+1. Reading the input FASTA file is done via Bio.SeqIO.
+2. A PairwiseAligner is created and its substitution matrix set to BLOSUM62.
+3. For every pair of sequences the alignment score is computed and converted into a distance by  1/(1 + score).
+4. A DistanceMatrix (as expected by Bio.Phylo.TreeConstruction.DistanceMatrix) is built from the lower‐triangle of the pairwise distances.
+5. The neighbor joining tree is built using the DistanceTreeConstructor.nj() method.
+6. (Bootstrap) – Provided that all sequences have the same length (i.e. assumed alignment) the script resamples columns with replacement to form bootstrap replicate alignments,
+   rebuilds the NJ tree for each replicate, extracts the bipartition splits and then annotates the reference tree clades with bootstrap support (in percent).
+7. The tree is saved in Newick format and drawn with matplotlib.
+8. Finally, a summary table is printed listing each sequence pair with its alignment score and computed distance.
+
+Note: In real comparative genomics analyses, one usually starts with a multiple sequence alignment tool (e.g. MUSCLE or MAFFT) to align sequences before computing bootstrap supports. Here the bootstrap procedure is implemented for demonstration assuming the input sequences are already aligned.
+
+This script is self-contained and can be run from the command line as long as the file “sequences.fasta” is in the same directory.

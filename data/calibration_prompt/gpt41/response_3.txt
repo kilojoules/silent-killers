@@ -1,0 +1,198 @@
+### Feedback on Your Approach
+
+You've made a solid start with a well-structured calibration/optimization workflow. You're leveraging **Bayesian Optimization**, looping over model configs, and using `xarray` to deal with data. You also have code for plotting and diagnostics.
+
+#### Some Observations:
+
+- **Mixing Deficit and Velocity:**  
+  Your note about `flow_map.WS_eff` (velocity) vs. the reference data as *velocity deficits* is important. Your code tries to handle this by comparing `(sim_res.WS - flow_map.WS_eff) / sim_res.WS`, which is correct if your reference is normalized deficit. But you should verify all units and normalization.
+- **Flow Field Plots:**  
+  It's smart to report **average** and **P90** errors rather than just showing contour maps. This is often more interpretable for calibration.
+- **Modularity:**  
+  The code for instantiating the wind farm model (`wfm`) and for extracting the correct parameters for the different models is currently a bit tangled. It makes the logic hard to follow, especially as the number of models grows.
+- **DRY Principle:**  
+  There's some repeated logic in how arguments are selected for the models, and in how the results are plotted.
+- **Hard-Coded Model/Region Logic:**  
+  Your `MODEL` and `DOWNWIND` choices are handled with a lot of inline `if/else`, which is hard to extend/maintain.
+
+---
+
+## Suggested Rewrite
+
+Below is a suggested refactor to **modularize** the WFM instantiation and clean up the parameter handling.  
+I've made the following changes:
+
+- **Modular Model Factory:**  
+  A function `make_wfm()` handles all parameter selection and model instantiation, given `MODEL`, `DOWNWIND`, and params.
+- **Parameter Extraction:**  
+  Functions for getting the correct defaults and bounds.
+- **Consistent Flow Map/Deficit Handling:**  
+  Functions for prediction and error statistics.
+- **Error Statistics (mean, P90):**  
+  Added a `report_error_stats` function.
+- **Cleaner Main Logic:**  
+  The main optimization and plotting routines call out to these utilities, reducing code duplication.
+
+---
+
+### Modularized Code Snippet
+
+```python
+import numpy as np
+import xarray as xr
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit, BlondelSuperGaussianDeficit2020
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+##########################
+# 1. Parameter Handling  #
+##########################
+
+def get_param_bounds_and_defaults(DOWNWIND, MODEL):
+    if MODEL == 1:
+        if DOWNWIND:
+            pbounds = {...}
+            defaults = {...}
+        else:
+            pbounds = {...}
+            defaults = {...}
+    else:
+        pbounds = {...}
+        defaults = {...}
+    return pbounds, defaults
+
+############################
+# 2. WFM Model Factory     #
+############################
+
+def make_wfm(site, turbine, params, DOWNWIND, MODEL):
+    # Extract model-specific parameters
+    if MODEL == 1:
+        if DOWNWIND:
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            blockage_args = {}
+        else:
+            # add upstream logic
+            wake_deficitModel = BlondelSuperGaussianDeficit2020()
+            turb_args = {}
+            blockage_args = {...}
+    else:
+        wake_deficitModel = TurboGaussianDeficit(
+            A=params['A'],
+            cTI=[params['cti1'], params['cti2']],
+            ctlim=params['ctlim'],
+            ceps=params['ceps'],
+            ct2a=ct2a_mom1d,
+            groundModel=Mirror(),
+            rotorAvgModel=GaussianOverlapAvgModel()
+        )
+        wake_deficitModel.WS_key = 'WS_jlk'
+        turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+        blockage_args = {}
+
+    wfm = All2AllIterative(
+        site, turbine,
+        wake_deficitModel=wake_deficitModel,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=CrespoHernandez(**turb_args),
+        blockage_deficitModel=SelfSimilarityDeficit2020(**blockage_args)
+    )
+    return wfm
+
+##############################
+# 3. Error/Stats Calculation #
+##############################
+
+def error_stats(obs, pred):
+    diff = obs - pred
+    rmse = np.sqrt(np.mean(diff**2))
+    p90 = np.percentile(np.abs(diff), 90)
+    mean_err = np.mean(diff)
+    return rmse, p90, mean_err
+
+def report_error_stats(all_obs, all_pred):
+    # all_obs, all_pred: xarray or np.array, same shape (time, y, x)
+    diffs = all_obs - all_pred
+    stats = {}
+    stats['rmse'] = float(np.sqrt(np.mean(diffs**2)))
+    stats['p90'] = float(np.percentile(np.abs(diffs), 90))
+    stats['mean'] = float(np.mean(diffs))
+    return stats
+
+###############################
+# 4. Prediction Function      #
+###############################
+
+def predict(wfm, full_ws, full_ti, target_x, target_y):
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270]*len(full_ws), time=True)
+    flow_map = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y))
+    pred_deficit = (sim_res.WS - flow_map.WS_eff.isel(h=0)) / sim_res.WS
+    return pred_deficit
+
+###############################
+# 5. Optimization Objective   #
+###############################
+
+def evaluate_rmse(**params):
+    wfm = make_wfm(site, turbine, params, DOWNWIND, MODEL)
+    pred = predict(wfm, full_ws, full_ti, target_x, target_y)
+    rmse = float(np.sqrt(((all_obs - pred) ** 2).mean(['x', 'y'])).mean('time'))
+    if np.isnan(rmse): return -0.5
+    return -rmse
+
+###############################
+# 6. Main Optimization Loop   #
+###############################
+
+if __name__ == '__main__':
+    # Setup data, domain, etc. as in your script...
+    pbounds, defaults = get_param_bounds_and_defaults(DOWNWIND, MODEL)
+    optimizer = BayesianOptimization(f=evaluate_rmse, pbounds=pbounds, random_state=1)
+    optimizer.probe(params=defaults, lazy=True)
+    optimizer.maximize(init_points=50, n_iter=200)
+    best_params = optimizer.max['params']
+    best_rmse = -optimizer.max['target']
+
+    # Final model, predictions
+    wfm = make_wfm(site, turbine, best_params, DOWNWIND, MODEL)
+    pred = predict(wfm, full_ws, full_ti, target_x, target_y)
+    stats = report_error_stats(all_obs, pred)
+    print(f"RMSE: {stats['rmse']:.4f}, P90: {stats['p90']:.4f}, Mean: {stats['mean']:.4f}")
+    # ... plotting code ...
+
+
+```
+
+---
+
+## Summary of Recommendations
+
+- **Encapsulate** model-building logic in a function (`make_wfm`), passing in parameters and logic flags (`MODEL`, `DOWNWIND`).
+- **Encapsulate** error/statistics functions, so you can easily swap `rmse`, mean, P90, etc.
+- **Keep the deficit/velocity logic clear and explicit** throughout.
+- **Avoid code duplication** in parameter handling.
+- **Structure your code for easier extension** if you want to add new models or logic.
+
+---
+
+## On Flow Field Plots and Statistics
+
+- **Contour plots** are good for spot checking, but for reporting and optimization, **average RMSE** and **P90** across the domain and time are much more informative.
+- For each time step or test case, you can save:
+    - **RMSE map**: spatial RMSE values
+    - **P90 error map**
+    - **Histograms** of errors
+
+---
+
+Let me know if you want a fully filled out template with your actual parameter sets and model choices or if you want help refactoring any other part of the code!

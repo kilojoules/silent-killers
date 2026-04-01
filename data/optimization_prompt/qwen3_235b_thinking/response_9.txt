@@ -1,0 +1,136 @@
+Based on the traceback and log output, here's the diagnosis and a robust solution to prevent this issue:
+
+### Diagnosis
+1. **Core Issue**: The main process fails when trying to read a worker file that is **not a valid HDF5 file** (specifically, "file signature not found" error).
+2. **Root Cause**: 
+   - One worker process (the 3000th task) likely crashed *during file writing*, leaving an incomplete/corrupted `.h5` file.
+   - The progress bar (`Optimizing layouts: 100%|██████████| 3000/3000`) incorrectly reported completion because:
+     - Multiprocessing progress tracking only checks if worker processes *exited*, not if they produced valid output.
+     - The worker may have exited with an error (e.g., crash during HDF5 write) but the main process counted it as "done".
+   - The main process later fails when aggregating results because it assumes all 3000 files are valid HDF5 files.
+
+3. **Why Existing Checks Failed**:
+   - The script only verifies if worker processes *completed* (exited), not if their output files are valid.
+   - No validation occurs before attempting to read worker files during aggregation.
+
+### Solution
+Modify the result aggregation step to **validate every worker file** before processing. Add these key improvements:
+1. **Pre-check file validity** (existence + HDF5 signature)
+2. **Verify critical data structure** inside the file
+3. **Fail fast with diagnostics** on first invalid file
+4. **Clean exit** without partial results
+
+#### Step-by-Step Code Changes
+Locate the aggregation loop (around line 448 in your traceback) and replace it with this robust version:
+
+```python
+import os
+import sys  # Add if not already imported
+
+# ... [rest of your code] ...
+
+def validate_worker_file(file_path: str) -> bool:
+    """Check if file exists and has valid HDF5 signature + required structure."""
+    # 1. Check file existence and size
+    if not os.path.exists(file_path):
+        logging.error(f"Worker file missing: {file_path}")
+        return False
+    if os.path.getsize(file_path) < 512:  # HDF5 sig is 8 bytes, but be safe
+        logging.error(f"File too small (<512B): {file_path} (size={os.path.getsize(file_path)}B)")
+        return False
+
+    # 2. Verify HDF5 signature (first 8 bytes)
+    with open(file_path, "rb") as f:
+        sig = f.read(8)
+    if sig != b"\x89HDF\r\n\x1a\n":
+        logging.error(f"Invalid HDF5 signature in {file_path} (sig={sig.hex()})")
+        return False
+
+    # 3. Check critical data structure (ADJUST KEYS TO YOUR ACTUAL DATA)
+    try:
+        with h5py.File(file_path, "r") as h5f:
+            required_keys = ["layout", "score", "metadata"]  # EXAMPLE - USE YOUR ACTUAL KEYS!
+            for key in required_keys:
+                if key not in h5f:
+                    logging.error(f"Missing required key '{key}' in {file_path}")
+                    return False
+            return True
+    except Exception as e:
+        logging.error(f"Structure validation failed for {file_path}: {str(e)}")
+        return False
+
+def main():
+    # ... [your existing setup code] ...
+    
+    # BEFORE aggregation: Validate ALL worker files
+    all_files_valid = True
+    for worker_file in worker_files:
+        if not validate_worker_file(worker_file):
+            all_files_valid = False
+            break  # Fail fast on first invalid file
+
+    if not all_files_valid:
+        logging.critical("Aborting: Invalid worker files detected. See errors above.")
+        sys.exit(1)
+
+    # ONLY NOW proceed with aggregation (all files are confirmed valid)
+    results = []
+    for worker_file in worker_files:
+        with h5py.File(worker_file, "r") as h5_in:
+            # ... [your existing data extraction] ...
+            results.append(data)
+    
+    # ... [rest of aggregation and output] ...
+```
+
+### Key Improvements Explained
+1. **Multi-Layer Validation**:
+   - **File existence/size check**: Catches missing/truncated files early
+   - **HDF5 signature verification**: Confirms it's a real HDF5 file (before `h5py` tries to open it)
+   - **Structure validation**: Ensures required datasets/groups exist (prevents "truncated but valid sig" files)
+
+2. **Fail-Fast with Diagnostics**:
+   - Stops at the **first invalid file** (no partial aggregation)
+   - Logs **specific failure reasons** (missing file, bad sig, missing keys)
+   - Includes **file size** and **hex signature** for debugging
+   - Clear critical error message before exit
+
+3. **Why This Solves Your Issue**:
+   - The original error (`OSError: file signature not found`) is caught in the signature check step
+   - Worker files created by crashed processes (with 0-byte size or partial writes) fail validation
+   - Progress bar inaccuracy is addressed by decoupling "process exited" from "valid output"
+
+### Critical Notes
+1. **Adjust `required_keys`**:
+   - Replace `["layout", "score", "metadata"]` with keys your workers **actually write** (check a known-good `.h5` file)
+   - Example: If workers write `farm_layout` and `optimization_score`, use:
+     ```python
+     required_keys = ["farm_layout", "optimization_score"]
+     ```
+
+2. **Recovery Strategy** (for your current run):
+   - Check which file caused the failure (look for the last `INFO:mp_main:...` line before the error)
+   - Example: If last success was `farm 9, type 5, seed 39`, re-run **only that task**:
+     ```bash
+     python precompute_farm_layouts.py --farm 9 --type 5 --seed 39 --output worker_9_5_39.h5
+     ```
+   - Replace the corrupted file with the new valid one, then re-run aggregation
+
+3. **Prevent Future Issues**:
+   - Add **atomic file writing** in workers (write to temp file → rename on success):
+     ```python
+     # In worker code
+     temp_path = worker_file + ".tmp"
+     with h5py.File(temp_path, "w") as f:
+         # ... write data ...
+     os.replace(temp_path, worker_file)  # Atomic on POSIX
+     ```
+   - This ensures only complete files are visible to the main process
+
+This solution guarantees:
+- ✅ Immediate detection of invalid worker files
+- ✅ Clean exit with actionable diagnostics
+- ✅ No partial/aggregated results when files are corrupt
+- ✅ Compatibility with your existing multiprocessing workflow
+
+The key insight is **never trust worker output files** – always validate before aggregation. The multi-layer check (existence → signature → structure) catches all common failure modes while providing clear recovery information.

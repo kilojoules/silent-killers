@@ -1,0 +1,119 @@
+### Diagnosis
+
+**The Problem:**
+The error `OSError: Unable to synchronously open file (file signature not found)` means that the file at `worker_file` **is not a valid HDF5 file**.
+
+Since your script successfully optimized 2999 layouts and then crashed on the 3000th attempt (likely the 50th seed's final run), this indicates a **single point of failure** at the very end.
+
+**Why it happened:**
+The "joining operation" (reading the worker files into the master dataset) failed because the specific file for that final worker layout is **corrupted, empty, or truncated**.
+*   **Most Likely Cause:** The worker process that generated the 3000th file crashed *before* it could finish writing the file (e.g., Ran out of memory, disk full, or timeout). The file exists on disk, but it is incomplete (e.g., 0 bytes or half-written), so `h5py` cannot read the "file signature" (the magic bytes that prove it's an HDF5 file).
+*   **Less Likely:** The path points to a file that was moved or deleted.
+
+---
+
+### How to Modify the Script
+
+To ensure reliability, you must validate the file **before** attempting to open it with `h5py`. This prevents the script from crashing in the callback or main loop.
+
+Here is a robust modification pattern for the `main` function around Line 448:
+
+```python
+import os
+import h5py
+import traceback
+
+# ... inside your main loop or file processing logic ...
+
+def validate_and_read_h5(file_path, description=""):
+    """
+    Checks if file exists, is not empty, and is a valid HDF5 file.
+    """
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"File not found: {file_path} (Description: {description})")
+    
+    file_size = os.path.getsize(file_path)
+    if file_size == 0:
+        raise ValueError(f"File is empty: {file_path} (Description: {description})")
+    
+    # Try to open to verify signature
+    try:
+        with h5py.File(file_path, 'r') as f:
+            return f
+    except OSError as e:
+        raise RuntimeError(f"Invalid HDF5 file signature: {file_path} ({e}) (Description: {description})")
+
+def main():
+    # ... setup code ...
+    
+    # Iterate through your seeds/layouts
+    for index, (farm_id, type_id, seed_id) in enumerate(your_iteration_list):
+        # ... optimization logic ...
+        
+        # --- MODIFIED SECTION START ---
+        worker_file = f"/path/to/worker_{index}.h5" # Adjust based on your actual naming
+        
+        try:
+            # Validate before reading
+            with validate_and_read_h5(worker_file, f"Farm {farm_id}, Seed {seed_id}") as h5_in:
+                # Your existing join/read logic here
+                data = h5_in[...]
+                # ... process data ...
+                
+                print(f"Processed Seed {seed_id} successfully.")
+        except (FileNotFoundError, ValueError, RuntimeError) as e:
+            print(f"CRITICAL: Failed to process Seed {seed_id}. Error: {e}")
+            print(f"Cleaning up and stopping to prevent further corruption.")
+            raise SystemExit(f"Script terminated due to invalid file: {e}")
+        # --- MODIFIED SECTION END ---
+        
+    print("All optimizations completed.")
+
+if __name__ == "__main__":
+    main()
+```
+
+### Key Changes Made:
+1.  **Pre-Check:** `os.path.getsize` ensures the file isn't empty (0 bytes) before `h5py` is invoked.
+2.  **Try/Except:** Wraps the `h5py.File` call. If `OSError` occurs (file signature error), it catches it immediately.
+3.  **Clean Exit:** If validation fails, the script stops (`SystemExit`) rather than continuing to crash deeper or corrupt the final output table.
+4.  **Detailed Logging:** It prints exactly which seed/farm failed so you know which job to re-run.
+
+---
+
+### Recovery Strategy (Recovering the Missing Data)
+
+Since you have the files on disk, you can likely save the work done for the previous 2999 items and re-run only the specific seed that failed.
+
+#### 1. Identify the Bad File
+Run this command in your terminal to find the problematic file. We are looking for a file that is either **0 bytes** or **too small** compared to others.
+
+```bash
+ls -lh /path/to/your/output_directory/*.h5 | tail -n 5
+```
+*Look for a file with size `0B` or significantly smaller than the others.*
+
+#### 2. Check the Integrity
+Even if it's not 0 bytes, it might be corrupted. Run this on the suspected file:
+
+```bash
+# If it's an HDF5 file, h5dump will tell you the structure
+h5dump /path/to/your/suspect_file.h5 -v
+```
+*If it outputs "Error: Unable to synchronously open file" or nothing, it is corrupted.*
+
+#### 3. Resume Execution
+1.  **Delete** the corrupted worker file from the output directory.
+2.  **Update the Output Manifest:** If your script saves a `.json` or `.csv` manifest of completed seeds, update it to mark the 3000th seed as "FAILED" or "PENDING". If your script doesn't do this, you will need to manually edit the configuration to exclude the 3000th seed from the first run, or simply delete the specific worker file and **re-run the specific seed** (e.g., Seed 50) in isolation.
+
+**Command to re-run just the failing seed (if the script supports seed arguments):**
+```bash
+# Example command (adjust flags for your script)
+python precompute_farm_layouts.py --seed 50 --start-index 2990
+```
+*If the script does not support resuming, you must edit the loop range to exclude the bad seed.*
+
+### Summary of Fixes
+1.  **Do not assume files are valid.** Always check `os.path.getsize` and `h5py` signature before reading.
+2.  **Do not let the script continue after a fatal read error.** `SystemExit` ensures you don't get a corrupted final dataset.
+3.  **Investigate the worker process.** If this happens again, check if the worker process was killed by `OOM Killer` (Out of Memory) on a specific seed type. If Seed 50 consistently fails, your memory usage for that specific farm type might be too high.

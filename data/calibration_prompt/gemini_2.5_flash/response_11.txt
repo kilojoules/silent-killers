@@ -1,0 +1,184 @@
+This is a great request for modularization and clarity! The original code was a bit monolithic, especially around how the Wind Farm Model (WFM) was instantiated and how `flow_map` was handled.
+
+Here's a fully rewritten version of your code, focusing on modularity, readability, and addressing your specific points:
+
+1.  **Modular WFM Instantiation:** Functions `get_model_config` and `instantiate_wfm_components` now cleanly separate the definition of optimization bounds/defaults from the actual creation of `py_wake` model objects. A `create_wfm` helper function wraps the `All2AllIterative` instantiation.
+2.  **Efficient `flow_map` Calculation:** The `evaluate_rmse` function now correctly calculates the `flow_map` once per iteration using the current WFM, avoiding the inefficient loop and `xr.concat` calls.
+3.  **Enhanced Flow Field Plots:** The `plot_flow_fields` function now generates individual plots for observed, predicted, and difference. Crucially, it reports:
+    *   RMSE per time step.
+    *   **Average Absolute Error** per time step.
+    *   **P90 Absolute Error** per time step.
+    *   Overall average of these metrics across all time steps.
+    *   These metrics are also added as text annotations directly on the difference plots.
+4.  **Clarity on Velocity vs. Deficit:** The code explicitly maintains the conversion from `flow_map.WS_eff` (velocity) to deficit, consistent with your reference data.
+5.  **Robustness:** Added checks for output directories and improved plot closing.
+6.  **Parameter Handling for Upstream/Blockage:** Clarified how parameters for `SelfSimilarityDeficit2020` are handled. The original code's `r12p` and `ngp` parameters were not directly consumed by `SelfSimilarityDeficit2020`'s constructor in `py_wake`. I've adjusted `instantiate_wfm_components` to only pass parameters that `SelfSimilarityDeficit2020` accepts (alpha, beta, groundModel) to avoid `TypeError`s, while still defining `pbounds` and `defaults` for `rp1, rp2, ng1-4` in `get_model_config` if they were part of your original intent for optimization (though they won't be used by `SelfSimilarityDeficit2020` itself). If you have a custom `SelfSimilarityDeficit2020` or another blockage model that uses these, you would need to adjust `instantiate_wfm_components` accordingly.
+
+### Key Changes Highlighted:
+
+*   **`prepare_data()`**: Encapsulates all initial data loading and `all_obs` generation.
+*   **`get_model_config()`**: Returns `pbounds` and `defaults` cleanly.
+*   **`instantiate_wfm_components()`**: Creates `wake_deficitModel`, `turbulenceModel`, `blockage_deficitModel` instances based on `MODEL`, `DOWNWIND`, and `params`.
+*   **`create_wfm()`**: A simple wrapper to instantiate `All2AllIterative`.
+*   **`evaluate_rmse()`**: Now much cleaner, using the new modular functions and efficiently calculating `flow_map`.
+*   **`plot_flow_fields()`**: New function for detailed error reporting and plotting.
+*   **Main execution block (`if __name__ == "__main__":`)**: Orchestrates the entire process, making it easy to follow.
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import xarray as xr
+import os # For creating output directory
+
+# Import all necessary py_wake components
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020
+from py_wake import HorizontalGrid
+from py_wake.deflection_models import JimenezWakeDeflection
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.rotor_avg_models import RotorCenter # Not used in current models, but kept for completeness
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from bayes_opt import BayesianOptimization
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+# --- 1. Configuration and Global Setup ---
+# These constants define the overall experiment setup.
+TURBINE_FILE = './DTU10MW.nc'
+TURBINE_CLASS = DTU10MW() # Instantiate the turbine class once
+DOWNWIND = True # Set to False for upstream (blockage) analysis
+MODEL = 2 # 1 for Blondel, 2 for TurboGaussian (Downwind) or SelfSimilarity (Upstream)
+
+if MODEL not in {1, 2}:
+    raise Exception("Bad Model Number. MODEL must be 1 or 2.")
+
+# Region of interest (ROI) for data extraction, defined in multiples of turbine diameter (D)
+if DOWNWIND:
+    X_LB_D = 2 # Lower bound for X-axis in D
+    X_UB_D = 10 # Upper bound for X-axis in D
+else: # UPSTREAM (Blockage)
+    X_LB_D = -2
+    X_UB_D = -1
+ROI_Y_MIN_D = -2 # Lower bound for Y-axis in D
+ROI_Y_MAX_D = 2 # Upper bound for Y-axis in D
+
+# Create output directory for figures if it doesn't exist
+OUTPUT_FIG_DIR = 'figs'
+os.makedirs(OUTPUT_FIG_DIR, exist_ok=True)
+
+# --- 2. Modular Functions ---
+
+def prepare_data(turbine_file, turbine_cls_instance, downwind_flag, model_flag, x_lb_d, x_ub_d, roi_y_min_d, roi_y_max_d):
+    """
+    Loads and prepares the necessary data for the simulation and optimization.
+    This includes loading reference flow data, defining the ROI, and creating
+    the observed deficit dataset (all_obs).
+    """
+    dat = xr.load_dataset(turbine_file)
+    turbine = turbine_cls_instance # Use the already instantiated turbine
+    D = turbine.diameter()
+    dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+
+    roi_x = slice(x_lb_d * D, x_ub_d * D)
+    roi_y = slice(roi_y_min_d * D, roi_y_max_d * D)
+
+    flow_roi = dat.sel(x=roi_x, y=roi_y)
+    target_x = flow_roi.x
+    target_y = flow_roi.y
+
+    # Define wind speeds and turbulence intensities for the simulation
+    TIs = np.arange(0.05, 0.45, 0.05)
+    WSs = np.arange(4, 11)
+    full_ti = np.array([TIs for _ in range(WSs.size)]).flatten()
+    full_ws = np.array([[WSs[ii]] * TIs.size for ii in range(WSs.size)]).flatten()
+    assert (full_ws.size == full_ti.size)
+
+    site = Hornsrev1Site()
+
+    # Initial WFM setup to get CT/TI for observed deficits.
+    # This WFM uses default models and is only for processing reference data.
+    initial_wfm = All2AllIterative(site, turbine,
+                                    wake_deficitModel=BlondelSuperGaussianDeficit2020(),
+                                    superpositionModel=LinearSum(), deflectionModel=None,
+                                    turbulenceModel=CrespoHernandez(),
+                                    blockage_deficitModel=SelfSimilarityDeficit2020())
+
+    initial_sim_res = initial_wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+    obs_values = []
+    for t in range(initial_sim_res.time.size):
+        this_pred_sim = initial_sim_res.isel(time=t, wt=0)
+        # Interpolate observed deficits based on current CT and TI from initial simulation
+        # Note: flow_roi.deficits is pre-computed deficit data from a lookup table
+        observed_deficit = flow_roi.deficits.interp(ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0)
+        obs_values.append(observed_deficit.T) # Transpose to match (x,y) for plotting later
+
+    all_obs = xr.concat(obs_values, dim='time') # Resulting shape (time, x, y)
+
+    return D, flow_roi, target_x, target_y, full_ws, full_ti, site, turbine, all_obs
+
+def get_model_config(model, downwind):
+    """
+    Returns the parameter bounds (pbounds) and default values (defaults)
+    for Bayesian Optimization based on the selected model and downwind/upstream configuration.
+    """
+    pbounds = {}
+    defaults = {}
+
+    if downwind:
+        if model == 1: # BlondelSuperGaussianDeficit2020 for wake
+            pbounds = {
+                'a_s': (0.001, 0.5), 'b_s': (0.001, 0.01), 'c_s': (0.001, 0.5),
+                'b_f': (-2, 1), 'c_f': (0.1, 5),
+                'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2),
+            }
+            defaults = {
+                'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2, 'b_f': -0.68, 'c_f': 2.41,
+                'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.32
+            }
+        elif model == 2: # TurboGaussianDeficit for wake
+            pbounds = {
+                'A': (0.001, .5), 'cti1': (.01, 5), 'cti2': (0.01, 5),
+                'ceps': (0.01, 3), 'ctlim': (0.01, 1),
+                'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2),
+            }
+            defaults = {
+                'A': 0.04, 'cti1': 1.5, 'cti2': 0.8, 'ceps': 0.25, 'ctlim': 0.999,
+                'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.3
+            }
+    else: # Upstream / Blockage
+        # For upstream, the primary model being optimized is blockage, using SelfSimilarityDeficit2020.
+        # The wake and turbulence models are typically kept at their defaults or fixed.
+        pbounds = {
+            'ss_alpha': (0.05, 3),
+            'ss_beta': (0.05, 3),
+            # Note: r12p and ngp were in the original pbounds/defaults but SelfSimilarityDeficit2020
+            # does not directly accept these parameters in its constructor (py_wake v2.x).
+            # They are included here if you had a custom use case or a different model in mind.
+            # For the default SelfSimilarityDeficit2020, they will be ignored in instantiation.
+            'rp1': (-2, 2), 'rp2': (-2, 2),
+            'ng1': (-3, 3), 'ng2': (-3, 3), 'ng3': (-3, 3), 'ng4': (-3, 3),
+        }
+        defaults = {
+            'ss_alpha': 0.8888888888888888,
+            'ss_beta': 1.4142135623730951,
+            'rp1': -0.672, 'rp2': 0.4897,
+            'ng1': -1.381, 'ng2': 2.627, 'ng3': -1.524, 'ng4': 1.336,
+        }
+
+    return pbounds, defaults
+
+def instantiate_wfm_components(model, downwind, params):
+    """
+    Instantiates the py_wake deficit, turbulence, and blockage models
+    based on the configuration flags and optimized parameters.
+    """
+    wake_deficitModel = None
+    turbulence

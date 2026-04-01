@@ -1,0 +1,184 @@
+# Diagnosis
+
+The issue is clear: **One or more HDF5 files written by worker processes are corrupted** (file signature not found). This typically happens when:
+
+1. A worker process crashed/was killed while writing to the HDF5 file
+2. The file was incompletely flushed to disk
+3. The joining operation tried to read an incomplete file
+
+The problem is that **errors in worker processes are not being detected until the main process tries to read the corrupted files**.
+
+# Solution
+
+Here's a modified script with robust error detection:
+
+```python
+import h5py
+import logging
+import os
+from pathlib import Path
+from multiprocessing import Pool
+import traceback
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, timeout=5):
+    """Validate that an HDF5 file is readable and not corrupted."""
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            _ = list(f.keys())
+        return True, "OK"
+    except Exception as e:
+        return False, f"HDF5 read error: {str(e)}"
+
+def worker_with_validation(args):
+    """Worker function that validates output before returning."""
+    try:
+        # ... your existing worker code ...
+        result = do_optimization_work(args)
+        
+        # Validate the output file immediately
+        worker_file = get_worker_filename(args)
+        is_valid, msg = validate_hdf5_file(worker_file)
+        
+        if not is_valid:
+            logger.error(f"Worker output validation FAILED for {worker_file}: {msg}")
+            return {
+                'success': False,
+                'error': f"Output file validation failed: {msg}",
+                'args': args
+            }
+        
+        logger.info(f"Worker output validated: {worker_file}")
+        return {
+            'success': True,
+            'result': result,
+            'args': args
+        }
+        
+    except Exception as e:
+        logger.error(f"Worker process failed: {str(e)}\n{traceback.format_exc()}")
+        return {
+            'success': False,
+            'error': str(e),
+            'args': args
+        }
+
+def main():
+    """Modified main with robust error handling."""
+    
+    worker_files = []
+    failed_tasks = []
+    
+    try:
+        with Pool(processes=num_workers) as pool:
+            # Use imap_unordered to get results as they complete
+            for i, result in enumerate(pool.imap_unordered(worker_with_validation, task_list)):
+                
+                # Check if worker reported success
+                if not result.get('success', False):
+                    error_msg = result.get('error', 'Unknown error')
+                    logger.error(f"Task {i} FAILED: {error_msg}")
+                    failed_tasks.append({
+                        'task_index': i,
+                        'args': result.get('args'),
+                        'error': error_msg
+                    })
+                    continue
+                
+                worker_file = get_worker_filename(result['args'])
+                
+                # Double-check file exists and is valid before proceeding
+                if not os.path.exists(worker_file):
+                    logger.error(f"Worker file missing after successful report: {worker_file}")
+                    failed_tasks.append({
+                        'task_index': i,
+                        'args': result['args'],
+                        'error': 'Output file missing'
+                    })
+                    continue
+                
+                is_valid, msg = validate_hdf5_file(worker_file)
+                if not is_valid:
+                    logger.error(f"Post-collection validation FAILED: {worker_file} - {msg}")
+                    failed_tasks.append({
+                        'task_index': i,
+                        'args': result['args'],
+                        'error': f'Post-validation failed: {msg}'
+                    })
+                    continue
+                
+                worker_files.append(worker_file)
+                logger.info(f"Completed {len(worker_files)}/{len(task_list)} optimizations successfully")
+        
+        # Check if any tasks failed
+        if failed_tasks:
+            logger.critical(f"\n{'='*60}")
+            logger.critical(f"PROCESS STOPPED: {len(failed_tasks)} tasks failed")
+            logger.critical(f"{'='*60}")
+            
+            for failed in failed_tasks:
+                logger.error(f"  Task {failed['task_index']}: {failed['error']}")
+            
+            # Optional: Save failed task info for recovery
+            save_failed_tasks(failed_tasks)
+            
+            raise RuntimeError(f"{len(failed_tasks)} worker tasks failed - process aborted")
+        
+        # Now safely join files
+        logger.info(f"All {len(worker_files)} worker files validated. Beginning join operation...")
+        join_worker_files(worker_files)
+        
+    except Exception as e:
+        logger.critical(f"FATAL ERROR: {str(e)}")
+        logger.critical(traceback.format_exc())
+        raise
+
+def save_failed_tasks(failed_tasks):
+    """Save failed task information for debugging/recovery."""
+    import json
+    with open('failed_tasks.json', 'w') as f:
+        json.dump(failed_tasks, f, indent=2)
+    logger.info("Failed task information saved to failed_tasks.json")
+
+if __name__ == '__main__':
+    main()
+```
+
+# Key Improvements
+
+| Issue | Solution |
+|-------|----------|
+| **No worker validation** | Validate HDF5 in worker before returning |
+| **Silent failures** | Return explicit success/error in result dict |
+| **Late detection** | Check files immediately after collection |
+| **No recovery info** | Save failed task details to JSON |
+| **No graceful shutdown** | Raise error and stop before join operation |
+
+# Recovery Strategy
+
+```python
+def recover_from_failed_tasks(failed_tasks_file):
+    """Re-run only the failed tasks."""
+    import json
+    with open(failed_tasks_file) as f:
+        failed = json.load(f)
+    
+    logger.info(f"Recovering {len(failed)} failed tasks...")
+    retry_tasks = [f['args'] for f in failed]
+    
+    # Re-run only these tasks
+    with Pool(processes=num_workers) as pool:
+        for result in pool.imap_unordered(worker_with_validation, retry_tasks):
+            if result['success']:
+                logger.info(f"Recovered task: {result['args']}")
+```
+
+This ensures **no corrupted files reach the join operation** and gives you a clear path to recovery.

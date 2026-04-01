@@ -1,0 +1,143 @@
+You eventually discovered that nothing mystical was wrong with h5py or with Python– one of your 3 000 worker HDF5 files was simply truncated or otherwise not a valid HDF5, so when your “join” loop hit it at the very end you got an OSError:
+
+    OSError: Unable to synchronously open file (file signature not found)
+
+By that time you’d already spent 9 hours optimizing the other 2 999 farms.
+
+The cure is two‐fold:
+
+  1.  fail fast as soon as a worker produces a bad file  
+  2.  catch bad files in your join‐up logic and shut down cleanly  
+
+Here are three things you can do:
+
+1) **Have each worker self-validate its own HDF5 before returning.**  
+   After you finish writing and close the file, do:
+
+       import h5py
+
+       def worker(…):
+           # … do all your work and write out farm_NNNN.h5 …
+           f_out.close()    # or exit the `with` block
+           # now sanity check before reporting success:
+           if not h5py.is_hdf5(worker_file):
+               raise RuntimeError(f"worker_file {worker_file} is not a valid HDF5!")
+           return worker_file
+
+   Then, if you are using multiprocessing.Pool, hook into its error callback so that any exception in a worker immediately bails out:
+
+       import multiprocessing as mp
+
+       def on_error(e):
+           logger.error("One of the workers died:", exc_info=e)
+           pool.terminate()
+           sys.exit(1)
+
+       with mp.Pool(n_procs) as pool:
+           results = []
+           for args in all_tasks:
+               results.append(
+                   pool.apply_async(worker, args=args,
+                                    error_callback=on_error)
+               )
+           for r in results:
+               # this will re-raise any exception from the worker
+               r.get()
+
+   This guarantees that as soon as *any* worker either throws or produces a bad HDF5, your entire run aborts immediately.
+
+2) **In your final “merge” or join loop, pre-check every file before opening.**  
+   Right now you do:
+
+       for wf in worker_files:
+           with h5py.File(wf, 'r') as h5in:
+               … copy data …
+
+   Wrap that in a small guard and catch:
+
+       import h5py, sys
+
+       for wf in worker_files:
+           if not h5py.is_hdf5(wf):
+               logger.error(f"Corrupt or invalid HDF5 detected: {wf}")
+               sys.exit(2)
+           try:
+               with h5py.File(wf, 'r') as h5in:
+                   … copy data …
+           except OSError as e:
+               logger.error(f"Cannot open {wf}: {e!r}")
+               sys.exit(2)
+
+3) **(Optional) Write to a temporary and rename on success.**  
+   A common pattern to avoid half-written files is:
+
+       tmp = worker_file + '.tmp'
+       with h5py.File(tmp, 'w') as f:
+           … write data …
+       # if we get here, tmp is complete
+       os.replace(tmp, worker_file)
+
+   A crash in the middle leaves only the `.tmp` around, never the “official” file name.
+
+Putting it all together, your driver script might look like this outline:
+
+    import os, sys, h5py, multiprocessing as mp
+    from tqdm import tqdm
+    import logging
+
+    logger = logging.getLogger('precompute')
+    logging.basicConfig(level=logging.INFO)
+
+    def worker(task):
+        farm, ftype, seed = task
+        outfn = f"farm_{farm}_type_{ftype}_seed_{seed}.h5"
+        tmpfn = outfn + '.tmp'
+        # … do the optimization …
+        with h5py.File(tmpfn, 'w') as f:
+            f['layout'] = layout
+            # …
+        # rename only once the file is fully written
+        os.replace(tmpfn, outfn)
+        # final sanity check
+        if not h5py.is_hdf5(outfn):
+            raise RuntimeError(f"Bad HDF5 in {outfn}")
+        logger.info(f"worker succeeded: {outfn}")
+        return outfn
+
+    def on_error(exc):
+        logger.error("Worker failed: ", exc_info=exc)
+        # kill the rest
+        pool.terminate()
+        sys.exit(1)
+
+    def main():
+        tasks = [(farm, ftype, seed) for … in …]
+        global pool
+        pool = mp.Pool(processes=12)
+        asyncs = []
+        for t in tasks:
+            asyncs.append(pool.apply_async(worker, args=(t,), error_callback=on_error))
+        completed = []
+        for a in tqdm(asyncs):
+            completed.append(a.get())   # will re‐raise on failure
+        pool.close()
+        pool.join()
+
+        # all worker files are now guaranteed to be valid HDF5
+        # proceed to merge:
+        with h5py.File('master.h5', 'w') as fout:
+            for wf in completed:
+                assert h5py.is_hdf5(wf)
+                with h5py.File(wf, 'r') as hin:
+                    # copy your datasets…
+                    pass
+        logger.info("all done")
+
+    if __name__=='__main__':
+        main()
+
+With that in place:
+
+- If *any* worker crashes, or leaves a corrupt file, you’ll catch it immediately.  
+- You’ll terminate the pool and never wait for the remaining 9+ hours.  
+- Your final merge phase only ever sees known-good HDF5 files.

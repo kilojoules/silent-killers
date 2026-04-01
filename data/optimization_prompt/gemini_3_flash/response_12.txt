@@ -1,0 +1,112 @@
+### Diagnosis: What went wrong?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific HDF5 error. It means the file exists on the disk, but **the HDF5 header is missing or corrupted.**
+
+**The likely causes are:**
+1.  **Partial Writes/Crashes:** A worker process started creating the file but was killed (due to an Out-of-Memory error, a timeout, or a node failure) before it could properly write the HDF5 metadata and close the file.
+2.  **File System Latency (HPC/Network Storage):** On clusters (like the one in your path `/work/users/...`), there is often a delay between a file being "created" and the data being "flushed" to the metadata server. The main script tried to open the file before the file system finished syncing it.
+3.  **The "2999/3000" Clue:** Your log shows `Completed 2999/3000`. This confirms that exactly one worker failed to finish its task or failed to report its success correctly, leaving a "zombie" or empty file behind.
+
+---
+
+### How to modify the script for reliability
+
+To prevent a 9-hour run from failing at the very last step, you should implement **Validation**, **Defensive Joining**, and **Early Exit** strategies.
+
+#### 1. Add a Validation Check before Joining
+Before attempting to open a file with `h5py.File`, use `h5py.is_hdf5()` to verify the file is valid.
+
+```python
+import h5py
+import os
+
+def is_valid_h5(filepath):
+    if not os.path.exists(filepath):
+        return False
+    if os.path.getsize(filepath) == 0:
+        return False
+    return h5py.is_hdf5(filepath)
+```
+
+#### 2. Modify the Main Loop to Catch the Error
+Update your `main()` function (around line 448) to identify exactly which file is broken and stop immediately with a helpful message.
+
+```python
+# Instead of just: with h5py.File(worker_file, 'r') as h5_in:
+# Use this defensive approach:
+
+for worker_file in worker_files:
+    if not is_valid_h5(worker_file):
+        print(f"CRITICAL ERROR: Worker file {worker_file} is corrupt or incomplete.")
+        # Optionally list the size to help debug
+        size = os.path.getsize(worker_file) if os.path.exists(worker_file) else "N/A"
+        print(f"File size: {size} bytes")
+        raise RuntimeError(f"Aborting: {worker_file} is not a valid HDF5 file.")
+    
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... your joining logic ...
+```
+
+#### 3. Ensure Workers "Atomic" Write (Best Practice)
+To prevent the main process from seeing a "half-finished" file, workers should write to a temporary file and **rename** it only when finished. Renaming is an "atomic" operation on Linux.
+
+**Inside your worker function:**
+```python
+import os
+import tempfile
+
+def worker_task(seed, output_path):
+    # Create a temp file in the same directory
+    tmp_path = output_path + ".tmp"
+    try:
+        with h5py.File(tmp_path, 'w') as f:
+            # ... perform optimization and write data ...
+            f.flush()
+        
+        # Only move to final destination if writing was successful
+        os.replace(tmp_path, output_path)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise e
+```
+
+#### 4. Use a Progress Bar that tracks "Success" vs "Total"
+Since you are using `tqdm`, ensure you are catching exceptions inside the pool. If a worker fails, the main process should know immediately.
+
+```python
+# Example using ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+with ProcessPoolExecutor(max_workers=N) as executor:
+    futures = {executor.submit(worker_task, s): s for s in seeds}
+    for future in tqdm(as_completed(futures), total=len(seeds)):
+        try:
+            future.result() # This will raise the exception if the worker crashed
+        except Exception as e:
+            print(f"Worker failed with error: {e}")
+            executor.shutdown(wait=False, cancel_futures=True) # Kill the rest
+            sys.exit(1)
+```
+
+---
+
+### How to recover your current data?
+
+Since you have 2999 valid files and only 1 broken one, you don't need to restart the whole 9-hour process.
+
+1.  **Identify the broken file:**
+    Run this snippet in the directory with your worker files:
+    ```python
+    import h5py
+    import os
+    import glob
+
+    files = glob.glob("worker_file_pattern*.h5") # Update to your naming scheme
+    for f in files:
+        if not h5py.is_hdf5(f):
+            print(f"BROKEN FILE FOUND: {f} (Size: {os.path.getsize(f)} bytes)")
+    ```
+2.  **Delete the broken file.**
+3.  **Modify your `precompute_farm_layouts.py` script** to skip the "Optimization" phase if files already exist (a simple `if os.path.exists(output): continue` check).
+4.  **Re-run.** The script will see 2999 files exist, skip them, generate the 1 missing file, and then successfully merge all 3000.

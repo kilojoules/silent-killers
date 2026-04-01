@@ -1,0 +1,216 @@
+Here’s a refactored, more modular version of your workflow.  The key ideas are:  
+  1.  Separate data loading, model‐building, simulation, error‐computing, optimization, and plotting into small functions.  
+  2.  Keep your `MODEL` / `DOWNWIND` logic in one place (the “factory” functions).  
+  3.  In your final summary, compute two statistics of the pointwise error field – the mean and the 90th percentile – instead of dumping every contour.  
+
+You should still be able to toggle MODEL=1/2 and DOWNWIND=True/False exactly as before; all your bounds, defaults and py_wake settings are carried through.
+
+```python
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from py_wake import HorizontalGrid
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit
+from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.ground_models import Mirror
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+from bayes_opt import BayesianOptimization
+
+# =============================================================================
+# 1) GLOBAL SETTINGS
+# =============================================================================
+MODEL     = 2       # 1 = Blondel, 2 = TurboGaussian
+DOWNWIND  = True    # True = downstream, False = upstream
+XB_LB, XB_UB = (2, 10) if DOWNWIND else (-2, -1)     # relative x‐bounds
+DIAM       = DTU10MW().diameter()
+ROI_SLICE  = dict(x=slice(XB_LB*DIAM, XB_UB*DIAM),
+                  y=slice(-2*DIAM, 2*DIAM))
+WS_RANGE   = np.arange(4, 11)
+TI_RANGE   = np.arange(0.05, 0.45, 0.05)
+FULL_WS, FULL_TI = np.repeat(WS_RANGE, TI_RANGE.size), np.tile(TI_RANGE, WS_RANGE.size)
+WD_VECTOR  = [270] * FULL_WS.size
+
+# =============================================================================
+# 2) DATA LOAD
+# =============================================================================
+def load_reference_flow(fname='./DTU10MW.nc'):
+    ds = xr.load_dataset(fname)
+    D = DTU10MW().diameter()
+    ds = ds.assign_coords(x=ds.x*D, y=ds.y*D)
+    roi = ds.sel(**ROI_SLICE)
+    return roi
+
+flow_ref = load_reference_flow()
+grid_x = flow_ref.x
+grid_y = flow_ref.y
+
+# =============================================================================
+# 3) MODEL FACTORY
+# =============================================================================
+def build_wfm(params):
+    """
+    Build and return a py_wake All2AllIterative instance
+    given a param‐dict.  Handles MODEL and DOWNWIND logic.
+    """
+    # Wake deficit model
+    if DOWNWIND:
+        if MODEL == 1:
+            wd_model = BlondelSuperGaussianDeficit2020(
+                a_s=params['a_s'], b_s=params['b_s'], c_s=params['c_s'],
+                b_f=params['b_f'], c_f=params['c_f'])
+        else:
+            wd_model = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel())
+            wd_model.WS_key = 'WS_jlk'
+        # turbulence args
+        turb = CrespoHernandez(c=np.array([params['ch1'], params['ch2'],
+                                            params['ch3'], params['ch4']]))
+        block = SelfSimilarityDeficit2020(groundModel=Mirror())
+    else:
+        # upstream logic (example with Blondel only)
+        wd_model = BlondelSuperGaussianDeficit2020()
+        turb = CrespoHernandez()
+        block = SelfSimilarityDeficit2020(
+            ss_alpha=params.get('ss_alpha',1.0),
+            ss_beta =params.get('ss_beta',1.0),
+            r12p    =np.array([params.get('rp1',0), params.get('rp2',0)]),
+            ngp     =np.array([params.get('ng1',0), params.get('ng2',0),
+                               params.get('ng3',0), params.get('ng4',0)]),
+            groundModel=Mirror() if MODEL==2 else None)
+    return All2AllIterative(
+        Hornsrev1Site(), DTU10MW(),
+        wake_deficitModel=wd_model,
+        superpositionModel=LinearSum(),
+        turbulenceModel=turb,
+        blockage_deficitModel=block)
+
+# =============================================================================
+# 4) SIMULATION & ERROR
+# =============================================================================
+def simulate_and_error(params):
+    """
+    Runs the WFM, extracts WS_eff, compares to reference deficits,
+    returns the negative RMSE (for maximization).
+    """
+    wfm = build_wfm(params)
+    sim = wfm([0],[0], ws=FULL_WS, TI=FULL_TI, wd=WD_VECTOR, time=True)
+    # assemble flow_map.WS_eff over time
+    fm = sim.flow_map(HorizontalGrid(x=grid_x, y=grid_y))
+    ws_eff = xr.concat([fm.isel(time=t)['WS_eff'] for t in range(fm.time.size)],
+                       dim='time')
+    # reference deficits for each time step (interpolated)
+    obs_list = []
+    for t in range(fm.time.size):
+        sim_ct = sim.isel(time=t).CT
+        sim_ti = sim.isel(time=t).TI
+        obs = flow_ref.deficits.interp(ct=sim_ct, ti=sim_ti, z=0).T
+        obs_list.append(obs)
+    obs_ds = xr.concat(obs_list, dim='time')
+    # prediction deficits: (free-stream - wake-speed)/free-stream
+    pred = (sim.WS - ws_eff.isel(h=0)) / sim.WS
+    # make shapes align: (time, y, x)
+    pred = pred.transpose('time','y','x')
+    # RMSE over x,y, then average in time
+    mse    = ((obs_ds - pred)**2).mean(dim=('x','y'))
+    rmse_t = np.sqrt(mse)
+    # overall
+    overall_rmse = float(rmse_t.mean())
+    # return negative because BayesianOptimization does MAX
+    return -overall_rmse
+
+# =============================================================================
+# 5) BOUNDS & DEFAULTS
+# =============================================================================
+if MODEL == 1 and DOWNWIND:
+    pbounds = {'a_s':(0.001,0.5),'b_s':(0.001,0.01),'c_s':(0.001,0.5),
+               'b_f':(-2,1),'c_f':(0.1,5),
+               'ch1':(-1,2),'ch2':(-1,2),'ch3':(-1,2),'ch4':(-1,2)}
+    defaults = {'a_s':0.17,'b_s':0.005,'c_s':0.2,
+                'b_f':-0.68,'c_f':2.41,
+                'ch1':0.73,'ch2':0.8325,'ch3':-0.0325,'ch4':-0.32}
+elif MODEL == 2 and DOWNWIND:
+    pbounds = {'A':(0.001,0.5),'cti1':(.01,5),'cti2':(.01,5),
+               'ceps':(0.01,3),'ctlim':(0.01,1),
+               'ch1':(-1,2),'ch2':(-1,2),'ch3':(-1,2),'ch4':(-1,2)}
+    defaults = {'A':0.04,'cti1':1.5,'cti2':0.8,
+                'ceps':0.25,'ctlim':0.999,
+                'ch1':0.73,'ch2':0.8325,'ch3':-0.0325,'ch4':-0.3}
+else:
+    # upstream cases...
+    pbounds = { ... }   # fill in as before
+    defaults = { ... }
+
+# =============================================================================
+# 6) RUN OPTIMIZATION
+# =============================================================================
+optimizer = BayesianOptimization(
+    f=simulate_and_error,
+    pbounds=pbounds,
+    random_state=1)
+
+optimizer.probe(params=defaults, lazy=True)
+optimizer.maximize(init_points=20, n_iter=80)
+
+best = optimizer.max['params']
+best_rmse = -optimizer.max['target']
+print("Best RMSE:", best_rmse)
+print("Best Params:", best)
+
+# =============================================================================
+# 7) FINAL RUN & SUMMARY PLOTS
+# =============================================================================
+def final_summary(params):
+    """Run one more simulation and plot mean & P90 time‐series of RMSE."""
+    wfm = build_wfm(params)
+    sim = wfm([0],[0], ws=FULL_WS, TI=FULL_TI, wd=WD_VECTOR, time=True)
+    fm = sim.flow_map(HorizontalGrid(x=grid_x,y=grid_y))
+    ws_eff = xr.concat([fm.isel(time=t)['WS_eff'] for t in range(fm.time.size)],
+                       dim='time')
+    obs_list, err_list = [], []
+    for t in range(fm.time.size):
+        sim_ct, sim_ti = sim.isel(time=t).CT, sim.isel(time=t).TI
+        obs = flow_ref.deficits.interp(ct=sim_ct,ti=sim_ti,z=0).T
+        pred = (sim.WS.isel(time=t) - ws_eff.isel(time=t))/sim.WS.isel(time=t)
+        err = (obs - pred).values.flatten()
+        obs_list.append(obs)
+        err_list.append(err)
+    err_array = np.vstack(err_list)   # shape (time, npoints)
+    mean_err = np.sqrt((err_array**2).mean(axis=1))
+    p90_err = np.sqrt(np.percentile(err_array**2, 90, axis=1))
+    # plot
+    plt.figure(figsize=(8,4))
+    plt.plot(mean_err, label='timewise RMSE')
+    plt.plot(p90_err,  label='timewise P90-error')
+    plt.xlabel('Time step')
+    plt.ylabel('Error')
+    plt.legend()
+    plt.title(f'Final RMSE={mean_err.mean():.3f}, P90={np.mean(p90_err):.3f}')
+    plt.tight_layout()
+    plt.show()
+
+final_summary(best)
+```
+
+Explanation of the main changes:
+
+1.  **build_wfm** encapsulates all your MODEL / DOWNWIND logic in one place, building the PyWake model from a single `params` dict.  
+2.  **simulate_and_error** runs one experiment, builds the flow map, interpolates the reference, and computes RMSE.  
+3.  We hand off that function directly to `BayesianOptimization` (it expects a single‐dict signature).  
+4.  After optimization, **final_summary** reruns with the optimal parameters, flattens all the errors, and then computes both the mean‐RMSE and the 90th percentile (P90) of the pointwise error at each time.  
+
+This pattern should be far easier to maintain, extend, and test. You also no longer generate dozens of contour plots – instead you get concise time series and summary statistics.

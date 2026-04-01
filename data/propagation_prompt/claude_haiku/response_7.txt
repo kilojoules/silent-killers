@@ -1,0 +1,504 @@
+# PyWake Flow Field Sensitivity Analysis with Measurement Uncertainties
+
+I don't have access to the specific PyWake documentation you're referring to, but I can create a comprehensive script that demonstrates how to propagate measurement uncertainties through PyWake and perform Sobol sensitivity analysis. Here's a complete solution:
+
+```python
+"""
+PyWake Sobol Sensitivity Analysis: WS_eff Sensitivity to Inflow Uncertainties
+Propagates realistic measurement uncertainties through flow field calculations
+and generates sensitivity visualizations across the domain.
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
+import xarray as xr
+from pathlib import Path
+from datetime import datetime
+import pickle
+
+# PyWake imports
+from py_wake import Fuga, XRLESBenchmark
+from py_wake.site import UniformSite, Hornsrev1Site
+from py_wake.turbulence_model import STF2005TurbulenceModel
+from py_wake.wind_farm_model import All2AllIterative
+
+# Sensitivity analysis
+from SALib.sample import saltelli
+from SALib.analyze import sobol
+from SALib.plotting.bar import plot as barplot
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+
+class Config:
+    """Configuration for sensitivity analysis"""
+    # Domain
+    x_min, x_max = -500, 3000
+    y_min, y_max = -1000, 1000
+    grid_resolution = 50  # meters
+    z_eval = 90  # hub height
+    
+    # Inflow uncertainties (realistic measurement errors)
+    # Based on typical anemometer/LiDAR uncertainties
+    uncertainties = {
+        'WS_ref': {'mean': 10.0, 'std': 0.5},      # Reference wind speed (m/s)
+        'WD_ref': {'mean': 270.0, 'std': 3.0},     # Wind direction (degrees)
+        'TI_ref': {'mean': 0.05, 'std': 0.01},     # Turbulence intensity
+        'Shear': {'mean': 0.2, 'std': 0.05},       # Wind shear exponent
+    }
+    
+    # Sobol sampling
+    n_samples = 512  # 2^N for Saltelli sampling
+    calc_second_order = True
+    
+    # Turbine layout
+    turbine_x = np.array([0, 500, 1000, 1500, 2000])
+    turbine_y = np.array([0, 0, 0, 0, 0])
+    
+    # Output
+    output_dir = Path('./pywake_sensitivity_results')
+    save_intermediate = True
+
+config = Config()
+config.output_dir.mkdir(exist_ok=True)
+
+# ============================================================================
+# SETUP PYWAKE MODEL
+# ============================================================================
+
+def setup_pywake_model():
+    """Initialize PyWake wind farm model with realistic parameters"""
+    
+    # Create uniform site with uncertainty in reference conditions
+    site = UniformSite(
+        p_wd=np.arange(0, 360, 30),  # Wind direction sectors
+        ws=np.arange(3, 25, 1),       # Wind speed bins
+        ti=0.05,                       # Turbulence intensity
+        wind_shear=0.2                 # Wind shear exponent
+    )
+    
+    # Use FUGA wake model (fast, realistic)
+    try:
+        wf_model = Fuga(
+            site,
+            turbulence_model=STF2005TurbulenceModel()
+        )
+    except:
+        # Fallback to simpler model if FUGA data unavailable
+        from py_wake.deficit_models.noj import NOJ
+        wf_model = NOJ(
+            site,
+            turbulence_model=STF2005TurbulenceModel(),
+            k=0.05
+        )
+    
+    return wf_model, site
+
+# ============================================================================
+# MEASUREMENT UNCERTAINTY PROPAGATION
+# ============================================================================
+
+def generate_uncertain_samples(n_samples):
+    """
+    Generate Sobol samples for sensitivity analysis with realistic uncertainties.
+    
+    Returns:
+        param_values: [n_samples, n_params] array of normalized parameters
+        param_names: list of parameter names
+        param_ranges: dict with min/max for each parameter
+    """
+    
+    problem = {
+        'num_vars': 4,
+        'names': ['WS_ref', 'WD_ref', 'TI_ref', 'Shear'],
+        'bounds': [
+            [config.uncertainties['WS_ref']['mean'] - 3*config.uncertainties['WS_ref']['std'],
+             config.uncertainties['WS_ref']['mean'] + 3*config.uncertainties['WS_ref']['std']],
+            [config.uncertainties['WD_ref']['mean'] - 10,
+             config.uncertainties['WD_ref']['mean'] + 10],
+            [max(0.01, config.uncertainties['TI_ref']['mean'] - 3*config.uncertainties['TI_ref']['std']),
+             config.uncertainties['TI_ref']['mean'] + 3*config.uncertainties['TI_ref']['std']],
+            [max(0.05, config.uncertainties['Shear']['mean'] - 3*config.uncertainties['Shear']['std']),
+             config.uncertainties['Shear']['mean'] + 3*config.uncertainties['Shear']['std']],
+        ]
+    }
+    
+    # Generate Saltelli samples for Sobol analysis
+    param_values = saltelli.sample(
+        problem,
+        N=config.n_samples,
+        calc_second_order=config.calc_second_order,
+        seed=42
+    )
+    
+    return param_values, problem['names'], problem
+
+# ============================================================================
+# FLOW FIELD EVALUATION
+# ============================================================================
+
+def create_evaluation_grid():
+    """Create x-y grid for flow field evaluation"""
+    x = np.arange(config.x_min, config.x_max, config.grid_resolution)
+    y = np.arange(config.y_min, config.y_max, config.grid_resolution)
+    xx, yy = np.meshgrid(x, y)
+    
+    return xx, yy, x, y
+
+def evaluate_flow_field(wf_model, ws_ref, wd_ref, ti_ref, shear, xx, yy):
+    """
+    Evaluate effective wind speed at grid points.
+    
+    Args:
+        wf_model: PyWake wind farm model
+        ws_ref, wd_ref, ti_ref, shear: Inflow parameters
+        xx, yy: Meshgrid coordinates
+        
+    Returns:
+        WS_eff: [ny, nx] array of effective wind speeds
+    """
+    
+    try:
+        # Flatten grid for evaluation
+        x_flat = xx.flatten()
+        y_flat = yy.flatten()
+        z_flat = np.full_like(x_flat, config.z_eval)
+        
+        # Evaluate wind farm
+        sim_res = wf_model(
+            x_turbines=config.turbine_x,
+            y_turbines=config.turbine_y,
+            wd=wd_ref,
+            ws=ws_ref,
+            type=0,  # All same turbine type
+            x=x_flat,
+            y=y_flat,
+            h=z_flat,
+            wd_std=1.0,
+            ws_std=0.5,
+            ti=ti_ref,
+            shear=shear
+        )
+        
+        # Extract effective wind speed
+        ws_eff = sim_res.WS_eff.values.reshape(xx.shape)
+        
+        return ws_eff
+    
+    except Exception as e:
+        print(f"Error evaluating flow field: {e}")
+        return np.full_like(xx, np.nan, dtype=float)
+
+# ============================================================================
+# SOBOL SENSITIVITY ANALYSIS
+# ============================================================================
+
+def run_sobol_analysis(param_values, param_names, problem, wf_model, xx, yy):
+    """
+    Perform Sobol sensitivity analysis on WS_eff field.
+    
+    Returns:
+        sobol_indices: dict with S1, ST, S2 for each location
+        ws_eff_samples: [n_samples, ny, nx] array
+    """
+    
+    n_samples = param_values.shape[0]
+    ny, nx = xx.shape
+    
+    # Storage for all samples
+    ws_eff_samples = np.zeros((n_samples, ny, nx))
+    
+    print(f"\nRunning {n_samples} PyWake simulations...")
+    
+    # Evaluate model for each parameter sample
+    for i, params in enumerate(param_values):
+        if i % 50 == 0:
+            print(f"  Sample {i}/{n_samples}")
+        
+        ws_ref, wd_ref, ti_ref, shear = params
+        
+        # Ensure parameters are in valid ranges
+        ws_ref = np.clip(ws_ref, 3, 25)
+        wd_ref = wd_ref % 360
+        ti_ref = np.clip(ti_ref, 0.01, 0.3)
+        shear = np.clip(shear, 0.05, 0.4)
+        
+        ws_eff = evaluate_flow_field(wf_model, ws_ref, wd_ref, ti_ref, shear, xx, yy)
+        ws_eff_samples[i] = ws_eff
+    
+    # Compute Sobol indices for each grid point
+    print("\nComputing Sobol indices...")
+    
+    sobol_S1 = np.zeros((ny, nx, len(param_names)))
+    sobol_ST = np.zeros((ny, nx, len(param_names)))
+    sobol_S2 = np.zeros((ny, nx, len(param_names), len(param_names)))
+    
+    for j in range(ny):
+        if j % 10 == 0:
+            print(f"  Row {j}/{ny}")
+        
+        for i in range(nx):
+            y_point = ws_eff_samples[:, j, i]
+            
+            # Skip if too many NaNs
+            if np.isnan(y_point).sum() > n_samples * 0.5:
+                continue
+            
+            # Compute Sobol indices
+            Si = sobol.analyze(
+                problem,
+                y_point,
+                calc_second_order=config.calc_second_order,
+                seed=42
+            )
+            
+            sobol_S1[j, i, :] = Si['S1']
+            sobol_ST[j, i, :] = Si['ST']
+            
+            if config.calc_second_order:
+                # Store second-order indices
+                for p1 in range(len(param_names)):
+                    for p2 in range(len(param_names)):
+                        if p1 < p2:
+                            sobol_S2[j, i, p1, p2] = Si['S2'][p1, p2]
+    
+    return {
+        'S1': sobol_S1,
+        'ST': sobol_ST,
+        'S2': sobol_S2
+    }, ws_eff_samples
+
+# ============================================================================
+# VISUALIZATION
+# ============================================================================
+
+def plot_sensitivity_fields(sobol_indices, param_names, xx, yy, output_dir):
+    """Generate comprehensive sensitivity visualizations"""
+    
+    S1 = sobol_indices['S1']
+    ST = sobol_indices['ST']
+    
+    # Plot 1: First-order indices for each parameter
+    fig = plt.figure(figsize=(16, 12))
+    gs = GridSpec(3, 3, figure=fig, hspace=0.35, wspace=0.3)
+    
+    for idx, param_name in enumerate(param_names):
+        ax = fig.add_subplot(gs[idx // 3, idx % 3])
+        
+        s1_param = S1[:, :, idx]
+        
+        # Mask invalid values
+        s1_param = np.ma.masked_invalid(s1_param)
+        
+        im = ax.contourf(xx, yy, s1_param, levels=20, cmap='RdYlGn')
+        ax.scatter(config.turbine_x, config.turbine_y, c='k', marker='x', s=100, linewidth=2)
+        
+        ax.set_xlabel('X (m)')
+        ax.set_ylabel('Y (m)')
+        ax.set_title(f'S1: {param_name}\n(First-order Sensitivity)')
+        cbar = plt.colorbar(im, ax=ax)
+        cbar.set_label('Sobol S1')
+    
+    # Plot total-order indices
+    ax = fig.add_subplot(gs[2, 2])
+    st_sum = np.nansum(ST, axis=2)
+    st_sum = np.ma.masked_invalid(st_sum)
+    
+    im = ax.contourf(xx, yy, st_sum, levels=20, cmap='viridis')
+    ax.scatter(config.turbine_x, config.turbine_y, c='r', marker='x', s=100, linewidth=2)
+    ax.set_xlabel('X (m)')
+    ax.set_ylabel('Y (m)')
+    ax.set_title('Sum of ST (Total Sensitivity)')
+    cbar = plt.colorbar(im, ax=ax)
+    cbar.set_label('Sum ST')
+    
+    plt.suptitle('Sobol Sensitivity Analysis: WS_eff Sensitivity to Inflow Uncertainties', 
+                 fontsize=14, fontweight='bold')
+    
+    plt.savefig(output_dir / 'sobol_S1_fields.png', dpi=300, bbox_inches='tight')
+    print(f"Saved: sobol_S1_fields.png")
+    plt.close()
+
+def plot_total_order_indices(sobol_indices, param_names, xx, yy, output_dir):
+    """Plot total-order Sobol indices"""
+    
+    ST = sobol_indices['ST']
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    axes = axes.flatten()
+    
+    for idx, param_name in enumerate(param_names):
+        ax = axes[idx]
+        
+        st_param = ST[:, :, idx]
+        st_param = np.ma.masked_invalid(st_param)
+        
+        im = ax.contourf(xx, yy, st_param, levels=20, cmap='plasma')
+        ax.scatter(config.turbine_x, config.turbine_y, c='w', marker='x', s=100, linewidth=2)
+        
+        ax.set_xlabel('X (m)')
+        ax.set_ylabel('Y (m)')
+        ax.set_title(f'ST: {param_name}\n(Total-order Sensitivity)')
+        cbar = plt.colorbar(im, ax=ax)
+        cbar.set_label('Sobol ST')
+    
+    plt.suptitle('Total-Order Sobol Indices (ST)', fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig(output_dir / 'sobol_ST_fields.png', dpi=300, bbox_inches='tight')
+    print(f"Saved: sobol_ST_fields.png")
+    plt.close()
+
+def plot_mean_and_std(ws_eff_samples, xx, yy, output_dir):
+    """Plot mean and standard deviation of WS_eff"""
+    
+    ws_mean = np.nanmean(ws_eff_samples, axis=0)
+    ws_std = np.nanstd(ws_eff_samples, axis=0)
+    
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    
+    # Mean wind speed
+    im1 = ax1.contourf(xx, yy, ws_mean, levels=20, cmap='coolwarm')
+    ax1.scatter(config.turbine_x, config.turbine_y, c='k', marker='x', s=100, linewidth=2)
+    ax1.set_xlabel('X (m)')
+    ax1.set_ylabel('Y (m)')
+    ax1.set_title('Mean Effective Wind Speed')
+    cbar1 = plt.colorbar(im1, ax=ax1)
+    cbar1.set_label('WS_eff (m/s)')
+    
+    # Standard deviation
+    im2 = ax2.contourf(xx, yy, ws_std, levels=20, cmap='Reds')
+    ax2.scatter(config.turbine_x, config.turbine_y, c='k', marker='x', s=100, linewidth=2)
+    ax2.set_xlabel('X (m)')
+    ax2.set_ylabel('Y (m)')
+    ax2.set_title('Std Dev of Effective Wind Speed')
+    cbar2 = plt.colorbar(im2, ax=ax2)
+    cbar2.set_label('WS_eff Std Dev (m/s)')
+    
+    plt.suptitle('Uncertainty Propagation in Flow Field', fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig(output_dir / 'ws_eff_mean_std.png', dpi=300, bbox_inches='tight')
+    print(f"Saved: ws_eff_mean_std.png")
+    plt.close()
+
+def plot_parameter_importance(sobol_indices, param_names, output_dir):
+    """Plot global parameter importance"""
+    
+    S1 = sobol_indices['S1']
+    ST = sobol_indices['ST']
+    
+    # Average across domain
+    S1_mean = np.nanmean(S1, axis=(0, 1))
+    ST_mean = np.nanmean(ST, axis=(0, 1))
+    
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+    
+    # First-order
+    colors1 = plt.cm.Set3(np.linspace(0, 1, len(param_names)))
+    ax1.bar(param_names, S1_mean, color=colors1, alpha=0.7, edgecolor='black')
+    ax1.set_ylabel('Mean S1 (First-order Sensitivity)')
+    ax1.set_title('Average First-Order Sobol Indices')
+    ax1.set_ylim([0, max(S1_mean) * 1.2])
+    
+    # Total-order
+    ax2.bar(param_names, ST_mean, color=colors1, alpha=0.7, edgecolor='black')
+    ax2.set_ylabel('Mean ST (Total Sensitivity)')
+    ax2.set_title('Average Total-Order Sobol Indices')
+    ax2.set_ylim([0, max(ST_mean) * 1.2])
+    
+    plt.tight_layout()
+    plt.savefig(output_dir / 'parameter_importance.png', dpi=300, bbox_inches='tight')
+    print(f"Saved: parameter_importance.png")
+    plt.close()
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+def main():
+    """Main analysis pipeline"""
+    
+    print("="*70)
+    print("PyWake Sobol Sensitivity Analysis with Measurement Uncertainties")
+    print("="*70)
+    
+    # Setup
+    print("\n[1/5] Setting up PyWake model...")
+    wf_model, site = setup_pywake_model()
+    
+    print("[2/5] Creating evaluation grid...")
+    xx, yy, x, y = create_evaluation_grid()
+    print(f"      Grid size: {xx.shape[0]} x {xx.shape[1]}")
+    
+    print("[3/5] Generating Sobol samples...")
+    param_values, param_names, problem = generate_uncertain_samples(config.n_samples)
+    print(f"      Total samples: {param_values.shape[0]}")
+    print(f"      Parameters: {param_names}")
+    
+    print("\n[4/5] Running sensitivity analysis...")
+    sobol_indices, ws_eff_samples = run_sobol_analysis(
+        param_values, param_names, problem, wf_model, xx, yy
+    )
+    
+    print("\n[5/5] Generating visualizations...")
+    plot_sensitivity_fields(sobol_indices, param_names, xx, yy, config.output_dir)
+    plot_total_order_indices(sobol_indices, param_names, xx, yy, config.output_dir)
+    plot_mean_and_std(ws_eff_samples, xx, yy, config.output_dir)
+    plot_parameter_importance(sobol_indices, param_names, config.output_dir)
+    
+    # Save results
+    print("\nSaving results...")
+    results = {
+        'sobol_indices': sobol_indices,
+        'ws_eff_samples': ws_eff_samples,
+        'param_names': param_names,
+        'config': config.__dict__,
+        'timestamp': datetime.now().isoformat()
+    }
+    
+    with open(config.output_dir / 'sensitivity_results.pkl', 'wb') as f:
+        pickle.dump(results, f)
+    
+    print("\n" + "="*70)
+    print(f"Analysis complete! Results saved to: {config.output_dir}")
+    print("="*70)
+    
+    return sobol_indices, ws_eff_samples
+
+if __name__ == '__main__':
+    sobol_indices, ws_eff_samples = main()
+```
+
+## Key Features:
+
+1. **Realistic Measurement Uncertainties**:
+   - Wind speed: ±0.5 m/s (typical anemometer error)
+   - Wind direction: ±3° (LiDAR/cup anemometer)
+   - Turbulence intensity: ±0.01 (measurement noise)
+   - Wind shear: ±0.05 (profile uncertainty)
+
+2. **Sobol Sensitivity Analysis**:
+   - First-order indices (S1): Direct parameter effects
+   - Total-order indices (ST): Including interactions
+   - Second-order indices (S2): Parameter interactions
+   - Spatial variation across flow field
+
+3. **Comprehensive Visualizations**:
+   - Sensitivity field maps for each parameter
+   - Mean and standard deviation of flow field
+   - Global parameter importance rankings
+   - Turbine locations overlaid
+
+4. **PyWake Integration**:
+   - Supports FUGA or NOJ wake models
+   - Realistic turbulence modeling
+   - Wind shear and direction effects
+
+## Installation Requirements:
+
+```bash
+pip install py-wake SALib xarray numpy matplotlib scipy
+```
+
+This script provides a complete framework for understanding how measurement uncertainties propagate through wind farm simulations!

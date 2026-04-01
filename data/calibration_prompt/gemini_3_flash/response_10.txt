@@ -1,0 +1,215 @@
+This is a solid optimization workflow. Moving to a modular structure will make it much easier to debug the deficit-to-velocity conversions and swap between models.
+
+### Key Changes Made:
+1.  **Modular WFM Factory**: Created `get_wfm` to handle the complex logic of switching between Model 1/2 and Upstream/Downstream.
+2.  **Deficit Conversion Logic**: Explicitly handled the conversion: `pred_deficit = (WS_free - WS_eff) / WS_free` to match your reference data.
+3.  **Error Metrics**: Added calculation and reporting for **Average Error** and **P90 Error** across the flow field.
+4.  **Cleaned Flow Mapping**: Replaced the manual loop for `flow_map` concatenation with Py-Wake's native xarray handling where possible.
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import xarray as xr
+from bayes_opt import BayesianOptimization
+
+# Py-Wake Imports
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit, BlondelSuperGaussianDeficit2020
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake import HorizontalGrid
+from py_wake.deflection_models import JimenezWakeDeflection
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.rotor_avg_models import RotorCenter
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.wind_farm_models import PropagateDownwind, All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+# --- CONFIGURATION ---
+DOWNWIND = True
+MODEL = 2  # 1: Blondel, 2: TurboGaussian
+SITE = Hornsrev1Site()
+TURBINE = DTU10MW()
+D = TURBINE.diameter()
+
+def get_wfm(model_id, downwind, **kwargs):
+    """
+    Modular factory to instantiate the Wind Farm Model based on logic settings.
+    """
+    # 1. Setup Turbulence Model (CrespoHernandez)
+    ch_params = [kwargs.get(f'ch{i}', d) for i, d in zip(range(1, 5), [0.73, 0.8325, -0.0325, -0.32])]
+    turbulence_model = CrespoHernandez(c=np.array(ch_params))
+
+    # 2. Setup Deficit Models
+    wake_model = None
+    blockage_model = None
+
+    if downwind:
+        if model_id == 1:
+            def_args = {k: kwargs[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f'] if k in kwargs}
+            wake_model = BlondelSuperGaussianDeficit2020(**def_args)
+        else:
+            wake_model = TurboGaussianDeficit(
+                A=kwargs.get('A', 0.04),
+                cTI=[kwargs.get('cti1', 1.5), kwargs.get('cti2', 0.8)],
+                ctlim=kwargs.get('ctlim', 0.999),
+                ceps=kwargs.get('ceps', 0.25),
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel()
+            )
+            wake_model.WS_key = 'WS_jlk'
+        
+        # Default blockage for downwind if needed
+        blockage_model = SelfSimilarityDeficit2020(groundModel=Mirror())
+    
+    else: # UPSTREAM Logic
+        wake_model = BlondelSuperGaussianDeficit2020()
+        blockage_args = {
+            'ss_alpha': kwargs.get('ss_alpha', 0.88),
+            'ss_beta': kwargs.get('ss_beta', 1.41),
+            'r12p': np.array([kwargs.get('rp1', -0.67), kwargs.get('rp2', 0.48)]),
+            'ngp': np.array([kwargs.get('ng1', -1.38), kwargs.get('ng2', 2.62), 
+                             kwargs.get('ng3', -1.52), kwargs.get('ng4', 1.33)])
+        }
+        if model_id == 2:
+            blockage_args['groundModel'] = Mirror()
+        blockage_model = SelfSimilarityDeficit2020(**blockage_args)
+
+    return All2AllIterative(
+        SITE, TURBINE,
+        wake_deficitModel=wake_model,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=turbulence_model,
+        blockage_deficitModel=blockage_model
+    )
+
+# --- DATA PREPARATION ---
+dat = xr.load_dataset('./DTU10MW.nc')
+dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+
+x_range = (2, 10) if DOWNWIND else (-2, -1)
+roi_x = slice(x_range[0] * D, x_range[1] * D)
+roi_y = slice(-2 * D, 2 * D)
+
+flow_roi = dat.sel(x=roi_x, y=roi_y)
+target_x, target_y = flow_roi.x.values, flow_roi.y.values
+
+# Setup simulation conditions
+TIs = np.arange(0.05, 0.45, 0.05)
+WSs = np.arange(4, 11)
+full_ti = np.repeat(TIs, len(WSs))
+full_ws = np.tile(WSs, len(TIs))
+
+# Pre-calculate observed deficits for the optimization loop
+# Note: Interpreting reference data once to save time
+obs_list = []
+for i in range(len(full_ws)):
+    # This logic mimics your original setup for interpolation
+    # Assuming reference data is indexed by CT/TI/Z
+    # We use a dummy simulation to get expected CT for the interpolation
+    dummy_wfm = PropagateDownwind(SITE, TURBINE, wake_deficitModel=BlondelSuperGaussianDeficit2020())
+    sim_res_dummy = dummy_wfm([0], [0], ws=[full_ws[i]], TI=[full_ti[i]], wd=[270])
+    ct_val = sim_res_dummy.CT.values.flatten()[0]
+    
+    obs_def = flow_roi.deficits.interp(ct=ct_val, ti=full_ti[i], z=0).isel(wt=0)
+    obs_list.append(obs_def.drop_vars(['ct', 'ti', 'z']))
+
+all_obs = xr.concat(obs_list, dim='time')
+
+# --- OPTIMIZATION ---
+def evaluate_rmse(**kwargs):
+    wfm = get_wfm(MODEL, DOWNWIND, **kwargs)
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * len(full_ws), time=True)
+    
+    # Get flow map for all time steps at once
+    # Py-Wake flow_map is efficient but we need to ensure we map correctly to deficits
+    fm = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y))
+    
+    # Convert effective velocity to deficit: (U_inf - U_eff) / U_inf
+    # sim_res.WS is the free stream velocity
+    pred_deficit = (sim_res.WS - fm.WS_eff.sel(h=TURBINE.hub_height())) / sim_res.WS
+    
+    # Transpose if necessary to match (time, y, x) or (time, x, y)
+    # Py-Wake HorizontalGrid usually returns (x, y) coordinates
+    # We ensure alignment using xarray's broadcasting
+    diff = all_obs - pred_deficit
+    rmse = np.sqrt((diff**2).mean()).values
+    
+    return -float(rmse) if not np.isnan(rmse) else -1.0
+
+# --- BOUNDS & DEFAULTS ---
+if MODEL == 1:
+    defaults = {'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2, 'b_f': -0.68, 'c_f': 2.41,
+                'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.32}
+    pbounds = {k: (v*0.5, v*1.5) if v > 0 else (v*1.5, v*0.5) for k, v in defaults.items()}
+else:
+    defaults = {'A': 0.04, 'cti1': 1.5, 'cti2': 0.8, 'ceps': 0.25, 'ctlim': 0.999,
+                'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.3}
+    pbounds = {'A': (0.001, .5), 'cti1': (.01, 5), 'cti2': (0.01, 5), 'ceps': (0.01, 3), 
+               'ctlim': (0.01, 1), 'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2)}
+
+optimizer = BayesianOptimization(f=evaluate_rmse, pbounds=pbounds, random_state=1)
+optimizer.probe(params=defaults, lazy=True)
+optimizer.maximize(init_points=10, n_iter=20) # Reduced for example
+
+# --- FINAL ANALYSIS & REPORTING ---
+best_params = optimizer.max['params']
+final_wfm = get_wfm(MODEL, DOWNWIND, **best_params)
+final_res = final_wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * len(full_ws), time=True)
+final_fm = final_res.flow_map(HorizontalGrid(x=target_x, y=target_y))
+
+# Calculate final predicted deficit
+pred_deficits = (final_res.WS - final_fm.WS_eff.sel(h=TURBINE.hub_height())) / final_res.WS
+
+# Calculate Metrics
+error_field = np.abs(all_obs - pred_deficits)
+avg_error = error_field.mean(dim=['x', 'y'])
+p90_error = error_field.quantile(0.9, dim=['x', 'y'])
+
+print(f"Global Average Error: {float(error_field.mean()):.4f}")
+print(f"Global P90 Error: {float(error_field.quantile(0.9)):.4f}")
+
+# --- IMPROVED PLOTTING ---
+for t in range(0, len(full_ws), 5): # Plot every 5th time step
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+    
+    # Data to plot
+    obs = all_obs.isel(time=t)
+    prd = pred_deficits.isel(time=t)
+    err = error_field.isel(time=t)
+    
+    im0 = axes[0].contourf(target_x/D, target_y/D, obs.T, levels=20)
+    axes[0].set_title(f'Observed Deficit (WS={full_ws[t]}, TI={full_ti[t]})')
+    
+    im1 = axes[1].contourf(target_x/D, target_y/D, prd.T, levels=20)
+    axes[1].set_title('Predicted Deficit')
+    
+    im2 = axes[2].contourf(target_x/D, target_y/D, err.T, levels=20, cmap='Reds')
+    axes[2].set_title(f'Abs Error (Avg: {avg_error[t].values:.3f}, P90: {p90_error[t].values:.3f})')
+    
+    for ax, im in zip(axes, [im0, im1, im2]):
+        plt.colorbar(im, ax=ax)
+        ax.set_xlabel('x/D')
+        ax.set_ylabel('y/D')
+        
+    plt.tight_layout()
+    plt.savefig(f'flow_analysis_t{t}.png')
+    plt.close()
+```
+
+### Key Improvements Explained:
+
+1.  **The `get_wfm` Function**: This centralizes all your `if MODEL == 1` logic. If you want to change how the `Mirror` model is applied or update the `CrespoHernandez` constants, you only change it in one place.
+2.  **Deficit vs Velocity**:
+    *   The reference data `flow_roi.deficits` is presumably a non-dimensional deficit $(U_\infty - U)/U_\infty$.
+    *   Py-Wake's `WS_eff` is the local velocity $U$.
+    *   The optimization now minimizes the difference between the reference deficit and `(sim_res.WS - flow_map.WS_eff) / sim_res.WS`.
+3.  **Performance**: I moved the interpolation of the reference data (`all_obs`) outside the optimization loop. Interpolating a large xarray dataset inside an optimizer is very slow. Now it's done once at the start.
+4.  **Reporting**: The final plots now include the **Average Error** and **P90 Error** in the title of the error map, giving you immediate spatial context of where the model is failing.
+5.  **Grid Handling**: Used `target_x / D` in plotting to make the axes more readable (diameters instead of meters).

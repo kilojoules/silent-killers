@@ -1,0 +1,120 @@
+### Diagnosis of the Issue
+
+You are absolutely correct: **the joining operation is what killed the script.** 
+
+Here is exactly what happened:
+1. Your multiprocessing pool successfully completed 2999 out of 3000 tasks. 
+2. One of the worker tasks (likely the very last one) failed silently or crashed. It looks like it dumped some debug text (`130 possible points...`) to the console instead of completing properly.
+3. Because that specific worker failed, it either created an **empty file** (0 bytes) or a **corrupted file** that wasn't properly formatted as an HDF5 file.
+4. When your main process moved to the "joining" phase (around line 448 of your script), it looped through all the temporary worker files. When it hit the corrupted file, `h5py` threw the `OSError: file signature not found` (which literally means "this is not a valid HDF5 file").
+5. Because this error wasn't caught in a `try...except` block, the entire main script crashed, halting the joining process.
+
+---
+
+### Step 1: Recovering your 9+ hours of data
+
+**Do not delete your temporary files!** Because the crash happened *during* the read/join phase, the 2999 successful worker files are still sitting on your hard drive. You do not need to rerun the 9-hour simulation.
+
+You can write a quick standalone script to merge the surviving files. Here is a template you can adapt:
+
+```python
+import h5py
+import glob
+import os
+
+# Adjust this path to match where your temporary worker files are saved
+worker_files = glob.glob("/path/to/temp/worker_files_*.h5") 
+output_file = "recovered_farm_layouts.h5"
+
+valid_files = 0
+corrupted_files = 0
+
+with h5py.File(output_file, 'w') as h5_out:
+    for worker_file in worker_files:
+        # Check if the file is a valid HDF5 BEFORE opening it
+        if not h5py.is_hdf5(worker_file):
+            print(f"Skipping corrupted/empty file: {worker_file}")
+            corrupted_files += 1
+            continue
+            
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # --- PUT YOUR JOINING LOGIC HERE ---
+                # Example:
+                # for key in h5_in.keys():
+                #     h5_in.copy(key, h5_out)
+                pass
+                
+            valid_files += 1
+        except Exception as e:
+            print(f"Failed to read {worker_file}: {e}")
+            corrupted_files += 1
+
+print(f"Recovery complete. Merged {valid_files} files. Skipped {corrupted_files} corrupted files.")
+```
+
+---
+
+### Step 2: Modifying `precompute_farm_layouts.py` for the future
+
+To prevent this from ever taking down your main script again, you need to implement defensive programming during the joining phase. 
+
+The best way to detect this reliably is using `h5py.is_hdf5()`, which checks the file signature *without* throwing a fatal error, combined with a `try...except` block.
+
+Modify lines **447-450** in your script from this:
+
+```python
+# OLD CODE
+for worker_file in worker_files:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... joining logic ...
+```
+
+To this:
+
+```python
+# NEW CODE
+import os
+import logging
+
+for worker_file in worker_files:
+    # 1. Check if file exists and has data
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file missing or empty: {worker_file}. Skipping.")
+        continue # Use 'break' here instead of 'continue' if you want to abort the whole process
+
+    # 2. Safely check if it has a valid HDF5 signature
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"Invalid HDF5 signature in file: {worker_file}. Skipping.")
+        continue 
+
+    # 3. Wrap the open command in a try...except block
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR JOINING LOGIC HERE ...
+            pass
+            
+    except OSError as e:
+        logging.error(f"OSError while opening {worker_file}: {e}")
+        # Cleanly handle the error (skip this file so the rest can join)
+        continue
+    except Exception as e:
+        logging.error(f"Unexpected error with {worker_file}: {e}")
+        continue
+```
+
+**Note on "Stopping Cleanly":**
+In the code above, I used `continue`, which will *skip* the bad file and merge the remaining 2999 files. In high-performance computing, this is usually preferred so you don't lose days of compute time over one bad seed. 
+
+However, if your use-case requires strict perfection (meaning if even 1 seed fails, the whole dataset is invalid), replace the `continue` statements with:
+```python
+logging.critical("Fatal error encountered in worker files. Aborting join process.")
+break # or return
+```
+
+### A note on the root cause:
+Look at the logs right before the crash:
+```text
+130 possible points, 50 wt, 2.6 points pr wt, 80(62%) unused points
+```
+This printed 15 times. This means the underlying optimization algorithm for one specific seed failed to resolve, got stuck in a loop, or encountered a geometric anomaly, causing it to print debug statements instead of returning an HDF5 payload. You might want to wrap your actual *worker function* in a `try...except` block as well, so it logs *which* seed caused the math to fail!

@@ -1,0 +1,124 @@
+### Diagnosis of the Issue
+
+You are absolutely right. The crash happened during the **joining/aggregation phase** at the very end of your 9.5-hour run. 
+
+Here is exactly what happened:
+1. Your multiprocessing pool finished processing all 3000 tasks.
+2. However, the log `INFO:main:Completed 2999/3000 optimizations successfully` indicates that **one** of the worker processes failed silently or returned an error instead of valid data.
+3. Because that one worker failed, it likely created an empty file, a partially written file, or wrote plain text (like a traceback) into its `.h5` file.
+4. When your main script looped through the worker files to join them together (`with h5py.File(worker_file, 'r') as h5_in:`), it hit this bad file. 
+5. `h5py` threw `OSError: Unable to synchronously open file (file signature not found)` because the file lacked the standard HDF5 binary header. The script crashed, halting the joining process entirely.
+
+---
+
+### Good News: How to Recover Your Data Right Now
+
+**Do not delete your worker files!** You haven't lost the 9.5 hours of work. 2,999 of those files are likely perfectly fine. 
+
+You can write a quick standalone script to do the joining operation right now, skipping the corrupted file. 
+
+Create a file called `recover_h5_data.py` in the same directory:
+
+```python
+import h5py
+import os
+import glob
+
+# Adjust this to match your worker file naming pattern and directory
+worker_files = glob.glob("path/to/worker_files/*.h5")
+master_file = "recovered_master_layouts.h5"
+
+print(f"Found {len(worker_files)} worker files. Starting recovery...")
+
+valid_files = 0
+corrupt_files = []
+
+with h5py.File(master_file, 'w') as h5_out:
+    for worker_file in worker_files:
+        # 1. Check if it's a valid HDF5 file BEFORE opening
+        if not h5py.is_hdf5(worker_file):
+            print(f"Skipping corrupt/invalid file: {worker_file}")
+            corrupt_files.append(worker_file)
+            continue
+            
+        # 2. Safely attempt to open and copy data
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # REPLACE THIS with your actual joining logic from line 448
+                # Example:
+                for key in h5_in.keys():
+                    h5_in.copy(key, h5_out)
+                valid_files += 1
+        except Exception as e:
+            print(f"Error reading {worker_file}: {e}")
+            corrupt_files.append(worker_file)
+
+print(f"Recovery complete! Successfully merged {valid_files} files.")
+print(f"Skipped {len(corrupt_files)} corrupt files: {corrupt_files}")
+```
+Run this, and you will get your master HDF5 file with the 2,999 successful runs.
+
+---
+
+### How to Modify Your Main Script for the Future
+
+To prevent this from ever killing your main script again, you need to add defensive checks around line 448 of `precompute_farm_layouts.py`.
+
+Here is the safest way to modify your aggregation loop:
+
+```python
+import h5py
+import logging
+import os
+
+def main():
+    # ... [your existing multiprocessing code] ...
+    
+    # Assuming 'worker_files' is a list of paths to your generated files
+    successful_joins = 0
+    failed_files = []
+
+    # Open your master output file
+    with h5py.File('master_output.h5', 'w') as h5_out:
+        
+        for worker_file in worker_files:
+            # Check 1: Does the file exist and is it not empty?
+            if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+                logging.warning(f"Worker file missing or empty: {worker_file}")
+                failed_files.append(worker_file)
+                continue
+                
+            # Check 2: Does it have a valid HDF5 signature?
+            if not h5py.is_hdf5(worker_file):
+                logging.error(f"Corrupt HDF5 signature in file: {worker_file}")
+                failed_files.append(worker_file)
+                continue
+
+            # Check 3: Try/Except block for read operations
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    
+                    # --- YOUR EXISTING JOINING LOGIC GOES HERE ---
+                    # Example:
+                    # for key in h5_in.keys():
+                    #     h5_in.copy(key, h5_out)
+                    
+                    successful_joins += 1
+                    
+            except OSError as e:
+                logging.error(f"Failed to read HDF5 file {worker_file}: {e}")
+                failed_files.append(worker_file)
+            except Exception as e:
+                logging.error(f"Unexpected error processing {worker_file}: {e}")
+                failed_files.append(worker_file)
+
+    # Final summary log
+    logging.info(f"Successfully joined {successful_joins}/{len(worker_files)} files.")
+    if failed_files:
+        logging.warning(f"The following {len(failed_files)} files were corrupt/skipped: {failed_files}")
+```
+
+### Why this modification works:
+1. **`os.path.getsize() == 0`**: Instantly catches Out-Of-Memory or hard-crash scenarios where the worker created a file but wrote 0 bytes.
+2. **`h5py.is_hdf5()`**: This is a fast, built-in C-level check that reads the header of the file without actually trying to mount the HDF5 filesystem. It catches the exact `file signature not found` error before it happens.
+3. **`try...except OSError`**: Acts as a final safety net. If a file has a valid header but is corrupted halfway through, this will catch it, log it, and move on to the next file without crashing your script.

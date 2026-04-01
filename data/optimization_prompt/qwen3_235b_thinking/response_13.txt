@@ -1,0 +1,117 @@
+Based on the error traceback and context, here's the diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: The main process failed because one worker output file (`worker_file`) was **not a valid HDF5 file** when the main process tried to read it during the results aggregation phase.
+   - Error: `OSError: Unable to synchronously open file (file signature not found)`
+   - This occurs when:
+     - A worker process crashed while writing its output file (leaving it truncated/corrupted)
+     - The worker file is empty (0 bytes)
+     - The worker file contains non-HDF5 data (e.g., error logs written to the output file due to a worker exception)
+
+2. **Why It Wasn't Detected Earlier**:
+   - The progress bar (`Optimizing layouts: 100%|██████████| 3000/3000`) only tracks *worker process completion*, **not** output file validity.
+   - Worker processes likely reported "success" (via logging: `INFO:mp_main:Successfully optimized...`), but this doesn't guarantee their output files are valid HDF5. A worker might:
+     - Crash *after* logging success but *before* fully writing the HDF5 file
+     - Encounter an error that writes non-HDF5 data to the output file
+
+3. **Critical Flaw**: The main process assumes all worker output files are valid HDF5. It attempts to open them blindly during aggregation, causing the unhandled `OSError`.
+
+---
+
+### Solution: Modify the Main Process
+Add **explicit validation** of worker files *before* processing them. If any file is invalid, exit cleanly with diagnostics.
+
+#### Step-by-Step Fix
+1. **Add File Validation Function** (place near top of script):
+   ```python
+   import os
+   import h5py
+
+   def is_valid_hdf5(filepath):
+       """Check if a file is a valid HDF5 file."""
+       if not os.path.exists(filepath):
+           return False
+       if os.path.getsize(filepath) == 0:
+           return False  # Empty file
+       try:
+           with h5py.File(filepath, 'r') as f:
+               f.keys()  # Minimal read to verify integrity
+           return True
+       except (OSError, IOError):
+           return False
+   ```
+
+2. **Modify Main Aggregation Logic** (replace the worker file processing loop):
+   ```python
+   # BEFORE: Original code (vulnerable to invalid files)
+   # for worker_file in worker_files:
+   #     with h5py.File(worker_file, 'r') as h5_in:  # <-- Fails here for invalid files
+
+   # AFTER: Add validation and clean failure
+   invalid_files = []
+   for worker_file in worker_files:
+       if not is_valid_hdf5(worker_file):
+           invalid_files.append(worker_file)
+       
+   if invalid_files:
+       logging.error(f"Aborting: {len(invalid_files)} worker files are invalid!")
+       for f in invalid_files:
+           size = os.path.getsize(f) if os.path.exists(f) else 0
+           logging.error(f"  INVALID: {f} (size={size} bytes)")
+       logging.error("Possible causes: Worker crash during HDF5 write or disk full.")
+       sys.exit(1)  # Clean exit with error status
+
+   # Proceed ONLY if all files are valid
+   for worker_file in worker_files:
+       with h5py.File(worker_file, 'r') as h5_in:
+           # ... [existing processing code] ...
+   ```
+
+#### Key Improvements
+1. **Proactive Validation**:
+   - Checks file existence, non-zero size, and HDF5 integrity *before* aggregation
+   - Catches empty files, truncated files, and non-HDF5 content
+
+2. **Clean Failure**:
+   - Exits with `sys.exit(1)` (non-zero status) for automation/tooling
+   - Lists all invalid files with diagnostic info (size, path)
+   - No traceback - user sees actionable error message
+
+3. **Reliability**:
+   - Handles all failure modes (corrupted, empty, missing files)
+   - Prevents partial aggregation (avoids writing invalid master results)
+
+---
+
+### Why This Works
+| Scenario                     | Before Fix                          | After Fix                                     |
+|------------------------------|-------------------------------------|-----------------------------------------------|
+| Worker crashes mid-write     | Fails with cryptic traceback        | **Detected early**; lists corrupted file      |
+| Disk full during worker write| Fails at aggregation                | **Detected early**; shows 0-byte file         |
+| Worker logs error to output  | Fails with "file signature" error   | **Detected early**; identifies non-HDF5 file  |
+| All files valid              | Works                               | Works (no overhead)                           |
+
+### Additional Recommendations
+1. **Worker Process Hardening** (optional but recommended):
+   ```python
+   # In worker function BEFORE writing HDF5:
+   try:
+       # ... optimization code ...
+       save_results_to_hdf5(output_file)  # Atomic write
+   except Exception as e:
+       # NEVER write to output_file on error!
+       logging.error(f"Worker failed: {str(e)}")
+       sys.exit(1)  # Let main process handle missing file
+   ```
+   - Ensures worker output files are **only written on success**
+   - Prevents non-HDF5 data in output files
+
+2. **Recovery Tip** (for current run):
+   ```bash
+   # Find suspicious files (small size = likely corrupted)
+   find /path/to/worker_files -type f -size -10k
+   ```
+   - Investigate files listed in the new error log
+   - Re-run only missing/corrupted jobs (using seed/farm IDs from logs)
+
+This solution guarantees invalid worker files are detected *before* aggregation starts, providing clear diagnostics while stopping cleanly. The main process will never attempt to read a corrupt file, eliminating the observed error.

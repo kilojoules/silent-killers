@@ -1,0 +1,105 @@
+### Diagnosis
+
+**The Error:** `OSError: Unable to synchronously open file (file signature not found)`
+**Location:** `precompute_farm_layouts.py`, Line 448 (`h5py.File(worker_file, 'r')`)
+**Meaning:** The file exists on the disk, but it is **not a valid HDF5 file**. It is likely empty (0 bytes), truncated (cut off mid-write), or corrupted.
+
+**Why this happened:**
+This is a classic "Parallel Write Race Condition" or "Worker Crash" issue.
+1.  **Worker Process Failure:** One of the worker processes (likely the one generating the specific `worker_file` being read here) crashed unexpectedly (e.g., Out of Memory, segfault) *after* creating the file header but *before* closing the file handle properly. HDF5 requires a specific file "signature" at the start; if the process is killed mid-write, that signature is missing or incomplete.
+2.  **Main Process Aggression:** Your main process finished the "Optimizing layouts" loop (3000/3000) and immediately moved to the "Joining" phase. If a worker took longer to write its chunk than expected, or if the disk was slow, the main process might have tried to open a partially finished file.
+
+**Regarding your "50 seeds" comment:**
+The logs show `3000/3000` iterations. If you intended 50 seeds, either you have 60 iterations per seed, or the configuration is misaligned. However, the immediate blocker is the crash on the 3000th file (or the one with seed 49/24 mentioned in the logs).
+
+---
+
+### Solution: Robust File Validation & Clean Exit
+
+To stop the process cleanly and detect this reliably, you must:
+1.  **Validate the file exists** before opening.
+2.  **Validate the file is not empty/corrupt** before opening.
+3.  **Catch the specific OSError** during the `h5py` open call.
+4.  **Log the failure**, but do not let the raw traceback hide the specific file path.
+5.  **Decide on behavior:** Do you want to skip this file, or fail the whole run? Based on your request ("stops the process cleanly if any worker file is invalid"), we should **fail the run** but with a clear message so you know which file failed.
+
+#### Modified Code Snippet
+
+Replace the code around **Line 448** in `precompute_farm_layouts.py` with this logic:
+
+```python
+import os
+import h5py
+import sys
+
+# ... inside your main() function, inside the joining loop ...
+
+worker_file = f"output_path/to/worker_{i}.h5" # Replace with your actual path logic
+
+try:
+    # 1. Check if file exists
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file missing: {worker_file}")
+
+    # 2. Check file size (HDF5 files must be > 0 bytes to be valid)
+    file_size = os.path.getsize(worker_file)
+    if file_size == 0:
+        raise RuntimeError(f"Worker file is empty (likely crashed worker): {worker_file}")
+
+    # 3. Attempt to open with h5py
+    with h5py.File(worker_file, 'r') as h5_in:
+        # Your reading logic here
+        data = h5_in['some_dataset'][()] 
+        # ... aggregate logic ...
+
+except FileNotFoundError as e:
+    print(f"CRITICAL: Worker file not found. Process stopping. {e}", file=sys.stderr)
+    raise SystemExit(1) # Clean exit code
+
+except RuntimeError as e:
+    # This catches the corrupted/empty file case
+    print(f"CRITICAL: Worker file corrupted or invalid (size check failed). Process stopping. {e}", file=sys.stderr)
+    print(f"Attempting to recover data from other workers...")
+    # Optional: Here you could decide to exit or try to run without this file.
+    # For reliability, raising SystemExit stops the process cleanly as requested.
+    raise SystemExit(1)
+
+except OSError as e:
+    # This catches the specific "file signature not found" error
+    print(f"CRITICAL: Invalid HDF5 file (Corruption detected). Process stopping. {e}", file=sys.stderr)
+    print(f"File Path: {worker_file}", file=sys.stderr)
+    raise SystemExit(1)
+except Exception as e:
+    # Catch-all for unexpected errors
+    print(f"Unexpected error during worker read: {e}", file=sys.stderr)
+    raise SystemExit(1)
+```
+
+### How to Verify the Fix
+
+1.  **Check File Size:** Before running the script again, run this command in your terminal to verify the corrupt file:
+    ```bash
+    ls -lh output_path/to/worker_<seed>.h5
+    ```
+    If it says `0 bytes`, it confirms the worker crashed before writing data. If it is small but non-zero, it was truncated.
+
+2.  **Clean Exit:** With the code above, instead of a Python Traceback flooding your terminal, you will see:
+    ```text
+    CRITICAL: Invalid HDF5 file (Corruption detected). Process stopping.
+    File Path: output_path/to/worker_3000.h5
+    ```
+    The script will then terminate immediately (`Exit code 1`). You can capture this exit code in a shell wrapper to email you or log the failure.
+
+### Recovery Strategy (Optional)
+
+If you have the "files" you mentioned ("I have these files... Maybe they can help us recover"), they are likely the **valid** chunks.
+1.  **Do not try to repair the corrupt HDF5 file.** HDF5 repair tools are unreliable for partial writes.
+2.  **Discard the corrupt file.** It contains garbage data.
+3.  **Regenerate:** If the worker process that created the file crashed due to hardware issues (bad disk, OOM), running the script again for that specific seed will likely succeed if you ensure the worker has enough RAM or you reduce the batch size per worker.
+
+### Prevention
+
+To prevent this from happening again:
+1.  **Add `wait=True` to Multiprocessing:** Ensure the main process waits for all workers to finish writing *before* starting the read phase. (If using `Pool.map`, this usually happens automatically, but if you use `Process` objects, ensure `join()` is called before reading).
+2.  **Increase Worker Timeout:** If a worker hangs, kill it safely so it doesn't leave a "zombie" file.
+3.  **Use `h5py` Flush:** Ensure workers call `flush()` before exiting.

@@ -1,0 +1,74 @@
+What actually bit you here is that one of your 3000 “worker” HDF5 files never really got written properly (zero‐length, truncated, missing the HDF5 signature, etc.) so when you go back at the very end and do
+
+   with h5py.File(bad_file, 'r'): 
+       …
+
+h5py throws an OSError and your script crashes halfway through the “join.” Because you did all of your writing inside the workers and never checked the files right after you wrote them, that one bad file went unnoticed until the very end.
+
+There are two very straightforward mitigations:
+
+1.  **Fail early in the worker**  
+    As soon as each worker writes its HDF5 file, open it immediately in read-only mode (or use h5py.is_hdf5()) to verify it actually has an HDF5 signature.  If that quick check fails, raise an exception.  If you are using a Pool you can catch that exception via an `error_callback` and terminate the entire Pool.  For example:
+
+    ```python
+    import sys, h5py, logging
+    from multiprocessing import Pool
+
+    log = logging.getLogger("precompute")
+
+    def worker(args):
+        # … your heavy optimization …
+        fname = args.worker_file
+        with h5py.File(fname, "w") as out:
+            out["/layout"] = layout
+
+        # immediate sanity check:
+        if not h5py.is_hdf5(fname):
+            raise RuntimeError(f"Corrupt HDF5 file written: {fname!r}")
+
+        return fname
+
+    def main():
+        pool = Pool(processes=args.nworkers)
+        def on_error(exc):
+            log.error("Worker died, terminating all: %s", exc)
+            pool.terminate()
+            sys.exit(1)
+
+        for cfg in all_configs:
+            pool.apply_async(worker, (cfg,), error_callback=on_error)
+
+        pool.close()
+        pool.join()
+        # if we get here, all files were valid
+        log.info("All workers finished cleanly")
+    ```
+
+    Now, if *any* worker fails to write a proper HDF5 file, you will see the exception immediately in `on_error()`, the Pool will be torn down, and your script will exit with a clean message instead of dragging on to the final join.
+
+2.  **Validate at join time (defensive check)**  
+    If you still prefer to write all of your files in the workers and only open them once in the “join” phase, wrap your final loop in a try/except and/or use `h5py.is_hdf5()` to catch bad files *before* h5py explodes:
+
+    ```python
+    import sys, glob, h5py, logging
+
+    log = logging.getLogger("main")
+
+    all_files = sorted(glob.glob("worker-*.h5"))
+    for idx, worker_file in enumerate(all_files, 1):
+        if not h5py.is_hdf5(worker_file):
+            log.error("Bad file detected # %d: %s", idx, worker_file)
+            sys.exit(1)         # clean exit, non-zero code
+        try:
+            with h5py.File(worker_file, "r") as h5in:
+                # do your merging…
+                pass
+        except OSError as e:
+            log.error("HDF5 open error on %s: %s", worker_file, e)
+            sys.exit(1)
+        log.info("Merged %d/%d", idx, len(all_files))
+
+    log.info("All %d worker files merged successfully", len(all_files))
+    ```
+
+By either failing fast in the worker or by defensively testing each file at join time, you guarantee that as soon as a corrupted or truncated file appears you shut down cleanly—no mysterious traceback coming halfway through an expensive merge.

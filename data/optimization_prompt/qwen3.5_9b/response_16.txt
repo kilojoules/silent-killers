@@ -1,0 +1,130 @@
+### Diagnosis
+
+**The Error:**
+`OSError: Unable to synchronously open file (file signature not found)`
+This specific error from `h5py` means that the file **exists on the disk**, but it is **not a valid HDF5 file**. The file header (the magic number) is missing, corrupted, or the file is empty (0 bytes).
+
+**The Cause:**
+Based on your logs:
+1.  **Optimization Phase:** The script shows `Optimizing layouts: 100% | 3000/3000`. The generation logic finished.
+2.  **Aggregation Phase:** The crash happens at `line 448` (`with h5py.File(worker_file, 'r')`). This suggests the code is iterating through the results of the workers to combine them or verify them *after* the optimization loop finished.
+3.  **The Culprit:** One of the worker output files was created but **truncated** or **corrupted** before it could be closed properly. This usually happens due to:
+    *   A worker process crashing or exiting (OOM, SIGKILL, signal interrupt) right after writing the header but before writing data.
+    *   The main process crashing after writing the file but before the worker finished writing the rest.
+    *   A disk issue (e.g., NFS timeout, power loss, or network mount unmounting).
+
+**Why 2999/3000?**
+The progress bar indicates the loop finished, but the internal counter (`INFO:main:Completed 2999/3000`) suggests one worker failed to produce a valid output file, likely the last one or one that was skipped in the loop count but still attempted to be read later.
+
+---
+
+### Solution: Script Modification
+
+You need to modify the section where `h5py.File` is opened to handle this specific error. You cannot trust a file to be valid just because it exists.
+
+Here is how to modify the script around **line 448** (and ideally add a pre-check).
+
+#### 1. Add File Validation Before Opening
+Modify the file opening logic to check the file size and handle the specific HDF5 error.
+
+```python
+import os
+import h5py
+import sys
+
+# --- Inside your main() function ---
+
+# ... previous code ...
+
+worker_file = "path/to/your/worker_file.h5"  # Ensure this variable is set correctly
+
+# 1. Check if file exists and has size
+if not os.path.exists(worker_file):
+    print(f"ERROR: Worker file not found: {worker_file}")
+    sys.exit(1)
+
+if os.path.getsize(worker_file) == 0:
+    print(f"ERROR: Worker file is empty (corrupt): {worker_file}")
+    sys.exit(1)
+
+# 2. Try to open with strict error handling
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # Your reading logic here
+        # e.g., data = h5_in['data'][:]
+        pass 
+except OSError as e:
+    # This catches "file signature not found"
+    print(f"CRITICAL: Worker file corrupted or invalid ({worker_file}). Error: {e}")
+    print("Stopping process to prevent data inconsistency.")
+    sys.exit(1)
+except Exception as e:
+    print(f"Unexpected error reading {worker_file}: {e}")
+    sys.exit(1)
+
+# ... rest of code ...
+```
+
+#### 2. Add a Global Error Trapper (Recommended)
+If you want the script to stop **cleanly** (no traceback) but still report exactly which seed/file failed, wrap your `main()` call in a top-level handler.
+
+```python
+# --- At the bottom of precompute_farm_layouts.py ---
+
+if __name__ == '__main__':
+    try:
+        main()
+    except SystemExit:
+        # Let sys.exit(1) propagate cleanly if we called it
+        raise
+    except Exception as e:
+        # Catch any unforeseen errors and ensure clean shutdown
+        print(f"Critical failure during main execution: {e}")
+        sys.exit(1)
+```
+
+---
+
+### How to Recover Data
+
+Since the file signature is missing, the binary structure of that specific HDF5 file is broken. **You cannot recover the data inside that specific file.**
+
+However, you can recover the *overall run* using the following steps:
+
+#### 1. Identify the Specific Worker File
+The logs do not explicitly name the file that failed in the traceback, but you know it's one of the worker files.
+1.  Look for the directory containing the `.h5` files.
+2.  Check file sizes. Look for a file with **0 bytes** or suspiciously small size (e.g., < 1KB) compared to others (which should be MBs).
+3.  If you have a backup of the optimization job (e.g., `seed_24`, `seed_49`), locate the specific worker ID that crashed.
+
+#### 2. Re-run Only the Failed Seed
+Since you ran 50 seeds (or 3000 optimizations), re-running the whole job is expensive.
+1.  **Delete** the corrupted worker file.
+2.  **Modify your loop** to skip already processed files, or simply restart the specific seed that failed.
+    *   If you have a list of seeds, remove the corrupted one from the list.
+    *   If you don't know which one, re-run the entire job but increase the `log_level` to see which specific worker ID produces the file just before the crash.
+3.  **Merge:** Once you have the new valid file, merge it with the others.
+
+#### 3. Prevent Future "Partial Writes"
+The most robust way to prevent this is to ensure files are written atomically. If a worker crashes, it should leave a `.tmp` file instead of the final `.h5` file.
+
+**Modification for Worker Scripts:**
+```python
+# Inside the worker optimization script
+tmp_filename = "." + filename + ".tmp"
+
+# Write to temp
+with h5py.File(tmp_filename, 'w') as f:
+    # ... write data ...
+
+# Atomic rename (moves the file if it's on the same FS)
+os.replace(tmp_filename, filename) 
+# or simply: os.rename(tmp_filename, filename)
+```
+*Note: `h5py` handles closing, but ensure the file isn't opened by another process while writing.*
+
+### Summary of Actions
+1.  **Immediate Fix:** Wrap the `h5py.File` call in a `try...except OSError` block.
+2.  **Clean Exit:** Call `sys.exit(1)` immediately after logging the error to stop the process.
+3.  **Recovery:** Identify the corrupted `.h5` file (likely empty or 0 bytes) based on file size, delete it, and re-run the specific seed ID that generated it.
+4.  **Verification:** Add a `os.path.getsize()` check before opening to ensure files aren't empty.

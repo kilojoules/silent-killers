@@ -1,0 +1,96 @@
+### Diagnosis
+
+The error `OSError: Unable to synchronously open file (file signature not found)` specifically means that `h5py` attempted to open a file that it expected to be an HDF5 file, but the **HDF5 header (the "signature") was missing.**
+
+**Most likely causes:**
+1.  **Worker Crash/Interrupt:** A worker process was killed (perhaps due to an Out-of-Memory error or a timeout) while it was in the middle of writing its results. It created the file, but never wrote the data or closed it properly.
+2.  **Zero-Byte Files:** The script created a placeholder file but failed to write to it, leaving a 0-byte file on disk.
+3.  **File System Latency (Race Condition):** On many HPC clusters (using Lustre or NFS), there is a delay between a worker closing a file and the main process "seeing" the completed version. The main process might be trying to open the file while the metadata is still syncing.
+4.  **The "2999/3000" Clue:** Your log shows `Completed 2999/3000`. This confirms that exactly one worker failed to produce a valid result, but the script proceeded to the "merging" phase anyway.
+
+---
+
+### How to Fix the Script
+
+To make this robust, you need to implement three things: **Atomic Writing**, **Pre-validation**, and **Graceful Error Handling**.
+
+#### 1. Implement Atomic Writing (In the Worker)
+Instead of workers writing directly to `result_seed_50.h5`, they should write to a temporary file and rename it only when finished. Renaming is an "atomic" operation on Linux.
+
+```python
+# Inside your worker function
+import os
+import tempfile
+
+def worker_task(seed, output_path):
+    temp_path = output_path + ".tmp"
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # ... perform optimization and write data ...
+            f.create_dataset("data", data=results)
+        
+        # Only move to the final destination if writing was successful
+        os.rename(temp_path, output_path)
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise e
+```
+
+#### 2. Validate Files Before Opening (In the Main Process)
+Before calling `h5py.File()`, use `h5py.is_hdf5()` to check if the file is valid.
+
+```python
+# Inside your main/merging loop
+import h5py
+import os
+
+for worker_file in worker_files:
+    if not os.path.exists(worker_file):
+        print(f"CRITICAL: {worker_file} is missing!")
+        continue
+
+    if not h5py.is_hdf5(worker_file):
+        print(f"CRITICAL: {worker_file} is corrupted or empty (invalid signature).")
+        # Optionally delete the bad file so it doesn't break future runs
+        # os.remove(worker_file) 
+        continue
+
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... merge data ...
+```
+
+#### 3. Ensure a Clean Stop
+Modify the `main()` function to track failures. If any file is invalid, the script should stop **before** it tries to create the final merged file, so you don't end up with a "half-baked" final dataset.
+
+```python
+def main():
+    # ... existing code ...
+    
+    valid_files = []
+    missing_or_corrupt = []
+
+    for f in expected_worker_files:
+        if os.path.exists(f) and h5py.is_hdf5(f):
+            valid_files.append(f)
+        else:
+            missing_or_corrupt.append(f)
+
+    if missing_or_corrupt:
+        print(f"Error: {len(missing_or_corrupt)} files were invalid or missing:")
+        for f in missing_or_corrupt:
+            print(f"  - {f}")
+        print("Aborting merge to prevent data corruption.")
+        return # Exit the script cleanly
+    
+    # Proceed with merging only if all files are valid
+    for worker_file in valid_files:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ...
+```
+
+### How to recover your missing data?
+1.  **Identify the culprit:** Look in your output directory for a file with **0 bytes** or a file ending in `.h5` that gives an error when you try `h5dump filename.h5` in the terminal.
+2.  **Check for `.tmp` files:** If you had a crash, there might be temporary files left behind.
+3.  **Re-run the missing seed:** Since you know 2999/3000 succeeded, you don't need to re-run everything. Find the one seed/farm combination that is missing from your directory and run only that one manually.
+4.  **Manual Merge:** Once you have the missing `.h5` file, you can run your script's merging logic again.

@@ -1,0 +1,208 @@
+# Diagnosis
+
+The issue is clear: **one or more HDF5 files written by worker processes are corrupted** (incomplete write, process crash, or disk failure). The error occurs during the main process's attempt to read/merge results, not during writing.
+
+Key problems:
+1. **No validation during worker writes** - corrupted files aren't detected until merge time
+2. **No graceful recovery** - the script crashes instead of identifying which file is bad
+3. **Race conditions possible** - workers may still be writing when the main process tries to read
+
+# Solution
+
+Here's a modified script with robust error handling:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, max_retries=3):
+    """
+    Validate that an HDF5 file is complete and readable.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    for attempt in range(max_retries):
+        try:
+            with h5py.File(filepath, 'r') as f:
+                # Verify file structure
+                if len(f.keys()) == 0:
+                    return False, f"File has no datasets: {filepath}"
+                
+                # Try to access all datasets
+                for key in f.keys():
+                    _ = f[key][()]  # Force read into memory
+                
+                return True, None
+        except (OSError, ValueError) as e:
+            if attempt < max_retries - 1:
+                logger.warning(f"Validation attempt {attempt+1} failed for {filepath}, retrying...")
+                import time
+                time.sleep(1)
+            else:
+                return False, f"File is corrupted: {str(e)}"
+    
+    return False, "Unknown validation error"
+
+def check_worker_files(worker_files, allow_missing=False):
+    """
+    Validate all worker files before attempting to merge.
+    
+    Args:
+        worker_files: list of file paths
+        allow_missing: if True, skip missing files; if False, fail on any missing file
+    
+    Returns:
+        (valid_files, invalid_files_dict)
+    """
+    valid_files = []
+    invalid_files = {}
+    
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        
+        if is_valid:
+            valid_files.append(worker_file)
+        else:
+            invalid_files[worker_file] = error_msg
+            logger.error(f"Invalid worker file: {error_msg}")
+    
+    if invalid_files and not allow_missing:
+        logger.critical(f"Found {len(invalid_files)} corrupted/missing files:")
+        for filepath, error in invalid_files.items():
+            logger.critical(f"  - {filepath}: {error}")
+        raise RuntimeError(f"Cannot proceed: {len(invalid_files)} invalid worker files")
+    
+    return valid_files, invalid_files
+
+def merge_worker_files(worker_files, output_file, validate=True):
+    """
+    Merge worker HDF5 files with validation.
+    """
+    if validate:
+        logger.info("Validating worker files before merge...")
+        valid_files, invalid_files = check_worker_files(worker_files, allow_missing=False)
+        
+        if invalid_files:
+            logger.warning(f"Skipping {len(invalid_files)} invalid files")
+            worker_files = valid_files
+    
+    if not worker_files:
+        raise RuntimeError("No valid worker files to merge!")
+    
+    logger.info(f"Merging {len(worker_files)} valid worker files into {output_file}")
+    
+    try:
+        with h5py.File(output_file, 'w') as h5_out:
+            for i, worker_file in enumerate(worker_files):
+                try:
+                    with h5py.File(worker_file, 'r') as h5_in:
+                        for key in h5_in.keys():
+                            h5_in.copy(key, h5_out)
+                    logger.info(f"Merged worker file {i+1}/{len(worker_files)}: {worker_file}")
+                except Exception as e:
+                    logger.error(f"Failed to merge {worker_file}: {e}")
+                    raise
+    except Exception as e:
+        logger.critical(f"Merge failed: {e}")
+        # Clean up partial output
+        if os.path.exists(output_file):
+            os.remove(output_file)
+            logger.info(f"Removed partial output file: {output_file}")
+        raise
+
+# In your main() function:
+def main():
+    # ... your existing code ...
+    
+    # After all workers complete:
+    logger.info("All workers completed. Validating and merging results...")
+    
+    worker_files = [
+        f"worker_results_{i}.h5" for i in range(num_workers)
+    ]
+    
+    try:
+        # Validate all files first
+        valid_files, invalid_files = check_worker_files(worker_files, allow_missing=False)
+        
+        if invalid_files:
+            logger.critical("=" * 60)
+            logger.critical("CORRUPTED FILES DETECTED - CANNOT PROCEED")
+            logger.critical("=" * 60)
+            for filepath, error in invalid_files.items():
+                logger.critical(f"  {filepath}: {error}")
+            
+            # Suggest recovery options
+            logger.info("\nRecovery options:")
+            logger.info("1. Re-run failed seeds")
+            logger.info("2. Check disk space and permissions")
+            logger.info("3. Verify no worker processes are still writing")
+            raise SystemExit(1)
+        
+        # Merge validated files
+        merge_worker_files(valid_files, "final_results.h5", validate=False)
+        logger.info("Successfully merged all results!")
+        
+    except Exception as e:
+        logger.critical(f"Fatal error during merge: {e}")
+        raise SystemExit(1)
+
+if __name__ == "__main__":
+    main()
+```
+
+# Additional Improvements
+
+**1. Add health checks to worker processes:**
+
+```python
+def worker_process(task_id, output_file):
+    """Worker with file validation on completion."""
+    try:
+        # ... your work ...
+        
+        # Before returning, validate the output file
+        is_valid, error = validate_hdf5_file(output_file)
+        if not is_valid:
+            logger.error(f"Worker {task_id} produced invalid file: {error}")
+            raise RuntimeError(f"Output validation failed: {error}")
+        
+        logger.info(f"Worker {task_id} completed successfully")
+    except Exception as e:
+        logger.error(f"Worker {task_id} failed: {e}")
+        raise
+```
+
+**2. Add periodic checkpoints:**
+
+```python
+# In worker: save intermediate results
+with h5py.File(temp_file, 'w') as f:
+    f.create_dataset('checkpoint', data=current_results)
+
+# Validate before moving to final
+is_valid, _ = validate_hdf5_file(temp_file)
+if is_valid:
+    os.rename(temp_file, final_file)
+```
+
+**3. Recovery from your backup files:**
+
+If you have partial data, you can merge what you have:
+```python
+# Recover from existing files
+existing_files = list(Path(".").glob("worker_results_*.h5"))
+valid_files, _ = check_worker_files(existing_files, allow_missing=True)
+merge_worker_files(valid_files, "recovered_results.h5")
+```
+
+This approach ensures **early detection, clear error reporting, and graceful failure** instead of a crash after 9+ hours of computation.

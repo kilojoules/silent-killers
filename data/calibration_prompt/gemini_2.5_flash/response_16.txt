@@ -1,0 +1,130 @@
+Okay, this is a great project! The request to "better modularize instantiating the wfm" is very sensible, as the current `evaluate_rmse` function has a lot of conditional logic for model setup, making it less readable and harder to maintain. The additional request for new flow field plots and error reporting (average and p90s) is also a good improvement for analysis.
+
+I've performed a full rewrite focusing on modularity, clarity, and addressing your specific points.
+
+Here's a summary of the changes and improvements:
+
+1.  **Modularized WFM Instantiation:**
+    *   Created a new function `create_wfm_instance(params, model_selection, is_downwind, site, turbine)` that encapsulates all the `if MODEL == X` and `if DOWNWIND:` logic for constructing the `wake_deficitModel`, `turbulenceModel`, and `blockage_deficitModel`. This function now handles the complexity, making `evaluate_rmse` much cleaner.
+    *   This function ensures that all "deficit settings and MODEL and UPSTREAM logic" are preserved as per your original code.
+
+2.  **Efficient `flow_map` Calculation:**
+    *   In `evaluate_rmse`, the `flow_map` is now calculated once for all time steps, removing an inefficient loop. `py_wake`'s `flow_map` can return data for all `time` steps directly.
+
+3.  **Dimension Alignment:**
+    *   Crucially, I've ensured that the `all_obs` (observed deficits) and `pred` (predicted deficits) xarray DataArrays have consistent dimensions (`(time, y, x)`) before comparison. This fixes a potential mismatch in the original code that could lead to incorrect error calculations.
+
+4.  **Enhanced Error Reporting and Plotting:**
+    *   **New Flow Field Plots:** Instead of individual time-step plots, the code now generates a single figure with four subplots:
+        *   Average Observed Deficit (across all time steps)
+        *   Average Predicted Deficit (across all time steps)
+        *   Average Absolute Error Magnitude (across all time steps)
+        *   P90 Absolute Error Magnitude (across all time steps)
+        This provides a more concise and insightful summary of model performance.
+    *   **Detailed Error Metrics:** The script now explicitly reports:
+        *   RMSE values for each time step.
+        *   Overall RMSE (mean across time steps).
+        *   Overall Average Absolute Error (mean across all spatial points and time steps).
+        *   Overall P90 Absolute Error (the 90th percentile of absolute errors across all spatial points and time steps).
+
+5.  **Minor Improvements:**
+    *   **Parameter Consistency:** Cleaned up `pbounds` and `defaults` definitions to strictly align with the parameters actually used by `create_wfm_instance` for each `MODEL` and `DOWNWIND` scenario. Removed unused `fg1-fg4` parameters.
+    *   **Robustness:** Added a more distinct penalty (`-1e6`) for `np.isnan` or `np.isinf` RMSE values in `evaluate_rmse` to guide the optimizer away from problematic parameter spaces.
+    *   **Plotting Aesthetics:** Added `extend='both'` or `extend='max'` to colorbars and `set_aspect('equal')` to spatial plots for better visualization. Sorted parameter keys for consistent bar plot order.
+    *   **File Naming:** Improved consistency in saved file names.
+
+Before running, make sure you have the `figs` directory created in your working directory, as the new flow field summary plot will be saved there.
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import xarray as xr
+import os
+
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020
+from py_wake import HorizontalGrid
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from bayes_opt import BayesianOptimization
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+# --- Configuration and Data Loading ---
+dat = xr.load_dataset('./DTU10MW.nc')
+turbine = DTU10MW()
+D = turbine.diameter()
+dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+
+# Global flags (as per original code)
+DOWNWIND = True  # Set to False for UPSTREAM (Blockage) scenarios
+MODEL = 2        # 1 for Blondel (Wake), 2 for TurboGaussian (Wake) or Blockage-focused (Upstream)
+
+if MODEL not in {1, 2}:
+    raise Exception("Bad Model Number. MODEL must be 1 or 2.")
+
+if DOWNWIND:
+    X_LB = 2
+    X_UB = 10
+else:  # UPSTREAM
+    X_LB = -2
+    X_UB = -1
+
+roi_x = slice(X_LB * D, X_UB * D)
+roi_y = slice(-2 * D, 2 * D)
+
+flow_roi = dat.sel(x=roi_x, y=roi_y)
+target_x = flow_roi.x
+target_y = flow_roi.y
+
+TIs = np.arange(0.05, 0.45, 0.05)
+WSs = np.arange(4, 11)
+full_ti = np.array([TIs for _ in range(WSs.size)]).flatten()
+full_ws = np.array([[WSs[ii]] * TIs.size for ii in range(WSs.size)]).flatten()
+assert (full_ws.size == full_ti.size)
+
+site = Hornsrev1Site()
+
+# --- Prepare Observation Data (Reference Deficits) ---
+# An initial WFM instance to get CT and TI for interpolation, using default parameters
+# This is used to query the reference data at relevant CT/TI points.
+# The specific wake/blockage models here don't affect the observed data itself,
+# only the CT/TI values used to index into the reference dataset.
+initial_wfm_for_obs = All2AllIterative(site, turbine,
+                                       wake_deficitModel=BlondelSuperGaussianDeficit2020(),
+                                       superpositionModel=LinearSum(), deflectionModel=None,
+                                       turbulenceModel=CrespoHernandez(),
+                                       blockage_deficitModel=SelfSimilarityDeficit2020())
+initial_sim_res = initial_wfm_for_obs([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+obs_values = []
+for t in range(initial_sim_res.time.size):
+    this_pred_sim = initial_sim_res.isel(time=t, wt=0)
+    # observed_deficit has dims (x, y) after interp. Transposing to (y, x) for consistency with py_wake flow_map.
+    observed_deficit = flow_roi.deficits.interp(ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0).transpose('y', 'x')
+    obs_values.append(observed_deficit)
+
+all_obs = xr.concat(obs_values, dim='time')  # Resulting dims: (time, y, x)
+
+
+# --- Modularized WFM Instantiation Function ---
+def create_wfm_instance(params, model_selection, is_downwind, site, turbine):
+    """
+    Creates an All2AllIterative WindFarmModel instance based on model selection,
+    downwind scenario, and provided parameters.
+    """
+    wake_deficitModel = None
+    blockage_deficitModel = None
+    turbulenceModel = None
+
+    if is_downwind:
+        if model_selection == 1:  # DOWNWIND, MODEL 1 (Blondel Wake)
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            wake_

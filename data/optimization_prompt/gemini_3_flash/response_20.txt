@@ -1,0 +1,100 @@
+### Diagnosis: What went wrong?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific HDF5 error. It means the file exists on disk, but the **HDF5 header (the "signature") is missing or corrupted.**
+
+This usually happens for one of three reasons:
+1.  **Crashed Worker:** A worker process was killed (e.g., by an Out-Of-Memory (OOM) killer or a segmentation fault) while it was creating the file, leaving a 0-byte or incomplete file.
+2.  **Improper Closing:** The worker script didn't explicitly call `.close()` or use a `with` statement, and the process ended abruptly, preventing the HDF5 metadata from being flushed from memory to disk.
+3.  **Race Condition:** The main script started reading the `worker_file` before the worker process had finished writing and closing it.
+
+The log `Completed 2999/3000` is the "smoking gun." It proves that one task failed or vanished, but your script proceeded to the merging phase anyway, where it tripped over the corpse of the 3000th file.
+
+---
+
+### How to modify the script for reliability
+
+To ensure this is detected and handled cleanly, you need to implement three layers of protection: **Validation**, **Immediate Error Detection**, and **Atomic Writing**.
+
+#### 1. Add a "Valid HDF5" Check
+Before attempting to open a file for merging, check if it’s actually a valid HDF5 file.
+
+```python
+import h5py
+import os
+
+def is_hdf5_valid(filepath):
+    if not os.path.exists(filepath):
+        return False
+    if os.path.getsize(filepath) == 0:
+        return False
+    return h5py.is_hdf5(filepath) # Built-in h5py check for the signature
+```
+
+#### 2. Catch Worker Failures Immediately
+If you are using `multiprocessing.Pool`, don't just wait for the loop to finish. Use a result handler that raises an exception the moment a single worker fails.
+
+**Old/Risky way:**
+```python
+results = pool.map(worker_func, tasks)
+# If a worker crashed, you might not know until here, or it might just return None
+```
+
+**New/Robust way:**
+```python
+# Using imap allows you to catch errors as they happen
+results = []
+try:
+    for res in pool.imap_unordered(worker_func, tasks):
+        results.append(res)
+except Exception as e:
+    logging.error(f"A worker failed with error: {e}")
+    pool.terminate()
+    pool.join()
+    sys.exit(1)
+```
+
+#### 3. Use Atomic File Writing in Workers
+To prevent "signature not found" errors, workers should write to a temporary file and rename it only when finished. Renaming is an atomic operation in Linux.
+
+**In your worker function:**
+```python
+def worker_func(task_params):
+    temp_path = f"worker_{id}.h5.tmp"
+    final_path = f"worker_{id}.h5"
+    
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # ... perform optimization and save ...
+            f.flush() 
+        
+        # Only rename if writing was successful
+        os.rename(temp_path, final_path)
+        return True
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise e # Re-raise so the main script catches it
+```
+
+#### 4. Update the Merging Logic
+Modify your `main()` function where the traceback occurred to skip or report invalid files instead of crashing.
+
+```python
+# Inside main() during the joining phase:
+for worker_file in worker_files:
+    if not is_hdf5_valid(worker_file):
+        logging.error(f"CRITICAL: Worker file {worker_file} is corrupt or incomplete!")
+        # Option A: Stop everything
+        raise RuntimeError(f"Corrupt worker file detected: {worker_file}")
+        # Option B: Skip and continue (if you don't mind missing data)
+        # continue 
+
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... merge data ...
+```
+
+### Summary of Recommendations
+1.  **Check `2999/3000`:** Look at your logs to find which `seed` or `type` is missing. It likely ran out of memory or hit a specific edge case that caused a crash.
+2.  **Implement `h5py.is_hdf5()`:** This prevents the `OSError` from killing the main script.
+3.  **Use `pool.terminate()` on failure:** Don't let the script wait 9 hours if a worker dies in the first 10 minutes.
+4.  **Check Disk Quota:** If you are on a cluster (HPC), check `quota -s`. HDF5 files fail to write signatures if the disk is full.

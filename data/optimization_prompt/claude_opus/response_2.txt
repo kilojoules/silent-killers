@@ -1,0 +1,251 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted or incomplete. The error occurs when trying to open a worker file during the consolidation phase after all optimizations have completed (2999/3000 successful).
+
+Here's how to modify the script to handle this more robustly:
+
+## 1. Add validation before consolidation:
+
+```python
+def validate_worker_file(filepath):
+    """Validate that a worker file can be opened and contains expected data."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Check if file can be opened and has content
+            if len(f.keys()) == 0:
+                return False, "File is empty"
+            # You could add more validation here, like checking for expected datasets
+            return True, "Valid"
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    # ... existing code ...
+    
+    # After all workers complete, validate files before consolidation
+    logger.info("Validating worker files before consolidation...")
+    invalid_files = []
+    for i, worker_file in enumerate(worker_files):
+        is_valid, error_msg = validate_worker_file(worker_file)
+        if not is_valid:
+            logger.error(f"Worker {i} file {worker_file} is invalid: {error_msg}")
+            invalid_files.append((i, worker_file, error_msg))
+    
+    if invalid_files:
+        logger.error(f"Found {len(invalid_files)} invalid worker files")
+        # Optionally, try to recover what we can
+        if len(invalid_files) < len(worker_files) * 0.1:  # Less than 10% failed
+            logger.info("Attempting to consolidate valid files only...")
+            valid_worker_files = [f for i, f in enumerate(worker_files) 
+                                  if not any(inv[0] == i for inv in invalid_files)]
+        else:
+            raise RuntimeError(f"Too many invalid files ({len(invalid_files)}), aborting consolidation")
+    else:
+        valid_worker_files = worker_files
+```
+
+## 2. Add periodic checkpointing within workers:
+
+```python
+def worker_process(worker_id, task_queue, result_queue, worker_file, checkpoint_interval=10):
+    """Modified worker with periodic flushing"""
+    completed = 0
+    
+    with h5py.File(worker_file, 'w') as h5_file:
+        while True:
+            task = task_queue.get()
+            if task is None:
+                break
+            
+            farm_idx, farm_type, seed = task
+            try:
+                # ... optimization code ...
+                
+                # Store result
+                store_layout_in_hdf5(h5_file, farm_idx, farm_type, seed, best_layout)
+                
+                completed += 1
+                # Periodic flush to ensure data is written
+                if completed % checkpoint_interval == 0:
+                    h5_file.flush()
+                    
+                result_queue.put((farm_idx, farm_type, seed, True, None))
+                
+            except Exception as e:
+                logger.error(f"Worker {worker_id} error: {e}")
+                result_queue.put((farm_idx, farm_type, seed, False, str(e)))
+        
+        # Final flush before closing
+        h5_file.flush()
+```
+
+## 3. Add recovery mechanism for partial data:
+
+```python
+def recover_partial_data(worker_files, output_file):
+    """Attempt to recover data from partially complete worker files"""
+    recovered_count = 0
+    failed_tasks = []
+    
+    with h5py.File(output_file, 'w') as h5_out:
+        for i, worker_file in enumerate(worker_files):
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # Copy all valid data
+                    for farm_key in h5_in.keys():
+                        farm_group = h5_in[farm_key]
+                        for type_key in farm_group.keys():
+                            type_group = farm_group[type_key]
+                            for seed_key in type_group.keys():
+                                try:
+                                    # Copy the dataset
+                                    source_path = f"{farm_key}/{type_key}/{seed_key}"
+                                    h5_in.copy(source_path, h5_out, source_path)
+                                    recovered_count += 1
+                                except Exception as e:
+                                    failed_tasks.append((farm_key, type_key, seed_key, str(e)))
+            except Exception as e:
+                logger.error(f"Could not read worker file {i}: {e}")
+                # Try to identify missing tasks by scanning the file system or logs
+    
+    logger.info(f"Recovered {recovered_count} layouts")
+    if failed_tasks:
+        logger.error(f"Failed to recover {len(failed_tasks)} layouts")
+        # Save failed tasks for potential re-run
+        with open('failed_tasks.json', 'w') as f:
+            json.dump(failed_tasks, f)
+    
+    return recovered_count, failed_tasks
+```
+
+## 4. Add graceful shutdown and cleanup:
+
+```python
+import signal
+import sys
+
+class GracefulKiller:
+    kill_now = False
+    def __init__(self):
+        signal.signal(signal.SIGINT, self._handle_signal)
+        signal.signal(signal.SIGTERM, self._handle_signal)
+    
+    def _handle_signal(self, signum, frame):
+        logger.warning(f"Received signal {signum}, initiating graceful shutdown...")
+        self.kill_now = True
+
+def main():
+    killer = GracefulKiller()
+    
+    # ... setup code ...
+    
+    # Modified progress loop
+    with tqdm(total=total_tasks, desc="Optimizing layouts") as pbar:
+        while completed_tasks < total_tasks and not killer.kill_now:
+            try:
+                result = result_queue.get(timeout=1.0)
+                # ... handle result ...
+            except queue.Empty:
+                continue
+    
+    if killer.kill_now:
+        logger.warning("Shutdown requested, saving partial results...")
+        # Signal workers to stop
+        for _ in range(num_workers):
+            task_queue.put(None)
+        
+        # Wait briefly for workers to finish current tasks
+        time.sleep(5)
+        
+        # Terminate remaining workers
+        for p in processes:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+        
+        # Attempt to consolidate what we have
+        recover_partial_data(worker_files, output_file)
+```
+
+## 5. For your current situation - Recovery script:
+
+```python
+#!/usr/bin/env python3
+"""Recover data from partial worker files"""
+
+import h5py
+import os
+import logging
+from pathlib import Path
+
+def recover_optimization_data(worker_dir, output_file):
+    """Recover all available data from worker files"""
+    worker_files = sorted(Path(worker_dir).glob("worker_*.h5"))
+    
+    total_recovered = 0
+    failed_files = []
+    
+    with h5py.File(output_file, 'w') as h5_out:
+        for worker_file in worker_files:
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # Use h5py's visitor pattern to copy all data
+                    def copy_item(name, obj):
+                        if isinstance(obj, h5py.Dataset):
+                            h5_in.copy(name, h5_out, name)
+                            total_recovered += 1
+                    
+                    h5_in.visititems(copy_item)
+                    print(f"Recovered data from {worker_file}")
+                    
+            except Exception as e:
+                print(f"Failed to read {worker_file}: {e}")
+                failed_files.append(str(worker_file))
+    
+    print(f"\nRecovery complete:")
+    print(f"  Total layouts recovered: {total_recovered}")
+    print(f"  Failed files: {len(failed_files)}")
+    
+    if failed_files:
+        print("\nFailed files:")
+        for f in failed_files:
+            print(f"  - {f}")
+    
+    # Try to identify missing combinations
+    with h5py.File(output_file, 'r') as h5_check:
+        found_combinations = set()
+        
+        def visitor(name, obj):
+            if isinstance(obj, h5py.Dataset):
+                parts = name.split('/')
+                if len(parts) == 3:  # farm/type/seed
+                    found_combinations.add(tuple(parts))
+        
+        h5_check.visititems(visitor)
+        
+        print(f"\nFound {len(found_combinations)} unique combinations")
+        
+        # Check what's missing (assuming you know the expected ranges)
+        # Adjust these ranges based on your setup
+        expected_farms = 10
+        expected_types = 6
+        expected_seeds = 50
+        
+        missing = []
+        for farm in range(expected_farms):
+            for ftype in range(expected_types):
+                for seed in range(expected_seeds):
+                    combo = (f"farm_{farm}", f"type_{ftype}", f"seed_{seed}")
+                    if combo not in found_combinations:
+                        missing.append(combo)
+        
+        if missing:
+            print(f"\nMissing {len(missing)} combinations")
+            with open('missing_combinations.txt', 'w') as f:
+                for m in missing:
+                    f.write(f"{m[0]},{m[1]},{m[2]}\n")
+
+if __name__ == "__main__":
+    # Run recovery
+    recover_optimization_data(".", "recovered_layouts.h5")
+```
+
+Run this recovery script in the directory with your worker files to salvage the 2999 successful optimizations. Then you can run a targeted job to compute just the missing combinations.

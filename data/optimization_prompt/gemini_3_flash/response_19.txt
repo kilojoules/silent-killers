@@ -1,0 +1,102 @@
+### Diagnosis: What went wrong?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific `h5py` error indicating that the file exists on disk, but it is **not a valid HDF5 file**. 
+
+**The most likely causes are:**
+1. **Truncated File:** A worker process was killed (e.g., by a cluster manager like Slurm due to time/memory limits) while it was in the middle of writing the file.
+2. **Empty File:** The worker initialized the file but crashed before writing any metadata/headers.
+3. **Race Condition:** The main script tried to open the file while the worker still had a "write lock" or hadn't flushed the buffer to disk.
+
+Since your log says `Completed 2999/3000`, exactly **one worker file** is corrupted. Because the script crashed during the "joining" phase, it stopped before saving the 2999 good results into the final master file.
+
+---
+
+### How to modify the script for reliability
+
+To prevent a single bad file from ruining 9 hours of work, you should implement **Validation**, **Exception Handling**, and **Atomic Writing**.
+
+#### 1. Add Validation during the Join (The "Quick Fix")
+Modify your `main()` function where it loops through `worker_files`. Use `h5py.is_hdf5()` to check the file signature before attempting to open it.
+
+```python
+import h5py
+import os
+import logging
+
+# ... inside main() where you join files ...
+
+failed_files = []
+for worker_file in worker_files:
+    # 1. Check if file is valid HDF5
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"Validation failed for {worker_file}: Invalid HDF5 signature.")
+        failed_files.append(worker_file)
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... copy your data to the master file ...
+            pass
+    except Exception as e:
+        logging.error(f"Could not read {worker_file}: {e}")
+        failed_files.append(worker_file)
+
+if failed_files:
+    print(f"⚠️ Warning: {len(failed_files)} files were skipped due to corruption.")
+    print(f"Broken seeds: {failed_files}")
+```
+
+#### 2. Implement Atomic Writes in Workers (The "Best Practice")
+To ensure the "Joining" script never even sees a half-finished file, workers should write to a temporary file and `rename` it only when finished. Renaming is an atomic operation in Linux.
+
+**In your worker function:**
+```python
+import os
+import tempfile
+
+def worker_task(seed, output_path):
+    # Write to a hidden/temp file first
+    tmp_path = output_path + ".tmp"
+    
+    try:
+        with h5py.File(tmp_path, 'w') as f:
+            # ... do the optimization and write data ...
+            f.flush()
+        
+        # Only move to final destination if writing finished successfully
+        os.replace(tmp_path, output_path)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise e
+```
+
+---
+
+### How to recover your data RIGHT NOW
+
+Don't delete anything! You can likely save the 2999 good files and identify the one bad one using this snippet:
+
+1. **Identify the broken file:**
+   Run this in a Python shell in your directory:
+   ```python
+   import h5py
+   import os
+   import glob
+
+   files = glob.glob("path/to/your/worker_files/*.h5") # adjust pattern
+   for f in files:
+       if not h5py.is_hdf5(f):
+           print(f"CORRUPT FILE FOUND: {f} (Size: {os.path.getsize(f)} bytes)")
+   ```
+
+2. **Manually resume the Join:**
+   * Move the "CORRUPT FILE" found above to a backup folder.
+   * Re-run your `precompute_farm_layouts.py`. 
+   * If the script is written to check if the master file already exists, it might try to append. If it's written to start fresh, it will now successfully loop through the 2999 valid files and create your final dataset.
+   * You will only be missing the data for that one specific seed, which you can re-run individually.
+
+### Summary of Changes recommended:
+1. **Pre-check:** Use `h5py.is_hdf5(path)` before opening.
+2. **Try/Except:** Wrap the file-opening logic so one crash doesn't kill the whole master process.
+3. **Atomic Move:** Workers should write to `.tmp` and rename upon completion.

@@ -1,0 +1,105 @@
+### Diagnosis: What Happened?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a very specific `h5py` error. It means the main process tried to open a worker's output file, but **the file is empty, corrupted, or incomplete.** 
+
+Here is the exact sequence of events that killed your script:
+1. Your script successfully ran 3000 optimization tasks using multiprocessing.
+2. 2999 of those tasks completed perfectly and wrote valid HDF5 files.
+3. **One task failed silently or was killed abruptly** (e.g., due to an Out-Of-Memory error, a silent exception in the worker, or running out of disk space). It created the file on the disk, but never wrote the HDF5 headers (the "file signature") to it.
+4. During the final "joining" phase (around line 448), your main script looped through all the worker files. When it hit the corrupted file, it tried to open it blindly with `h5py.File()`, triggering the fatal crash before it could save the final combined file.
+
+---
+
+### Phase 1: Recovering your 9 hours of data (Do this first)
+
+**Do not rerun the 9-hour job!** You still have 2999 valid worker files on your disk. You can write a short, separate script to merge the surviving files into your final dataset. 
+
+Here is a standalone recovery script you can adapt to merge your files right now:
+
+```python
+import h5py
+import glob
+import os
+
+# 1. Find all your worker files (adjust the path/extension to match yours)
+worker_files = glob.glob("path/to/worker_files/*.h5")
+output_file = "recovered_final_layouts.h5"
+
+valid_files = []
+corrupted_files = []
+
+# 2. Safely check which files are valid
+for f in worker_files:
+    if h5py.is_hdf5(f): # This safely checks the signature without crashing!
+        valid_files.append(f)
+    else:
+        corrupted_files.append(f)
+
+print(f"Found {len(valid_files)} valid files and {len(corrupted_files)} corrupted files.")
+if corrupted_files:
+    print(f"Corrupted files: {corrupted_files}")
+
+# 3. Merge the valid files
+with h5py.File(output_file, 'w') as h5_out:
+    for i, valid_file in enumerate(valid_files):
+        try:
+            with h5py.File(valid_file, 'r') as h5_in:
+                # ---> INSERT YOUR JOINING LOGIC HERE <---
+                # Example: h5_in.copy(h5_in['dataset'], h5_out, f"farm_{i}")
+                pass
+                
+        except Exception as e:
+            print(f"Unexpected error reading {valid_file}: {e}")
+            
+print("Recovery complete!")
+```
+
+---
+
+### Phase 2: Modifying `precompute_farm_layouts.py`
+
+To prevent this from ever crashing your main script again, you need to make your joining loop resilient. Instead of trusting that every file is perfect, use `h5py.is_hdf5()` to check the file before opening it, and wrap the opening process in a `try...except` block.
+
+Find **line 448** in `/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py` and modify your joining loop to look like this:
+
+```python
+import h5py
+import logging
+
+# ... inside your main() function ...
+
+failed_files = []
+
+for worker_file in list_of_worker_files:
+    # 1. Check if the file exists and is a valid HDF5 file BEFORE opening
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"File signature missing or corrupted: {worker_file}")
+        failed_files.append(worker_file)
+        continue # Skip this file and move to the next one
+
+    # 2. Use try-except as a secondary safety net
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Your existing joining logic goes here
+            pass
+            
+    except OSError as e:
+        logging.error(f"OS Error while reading {worker_file}: {e}")
+        failed_files.append(worker_file)
+        continue
+    except Exception as e:
+        logging.error(f"Unexpected error while reading {worker_file}: {e}")
+        failed_files.append(worker_file)
+        continue
+
+# 3. Report at the end
+if failed_files:
+    logging.warning(f"Completed joining, but {len(failed_files)} files were corrupted and skipped.")
+    # Optional: If you want the script to strictly FAIL if ANY file is missing, do this:
+    # raise RuntimeError(f"Joining aborted. {len(failed_files)} worker files were invalid.")
+else:
+    logging.info("Successfully joined all worker files.")
+```
+
+### A Note on the Root Cause
+Because one file corrupted, you should check your system logs (`dmesg -T` on Linux) to see if a worker process was killed by the **OOM (Out of Memory) Killer**. When a process is killed abruptly by the OS, Python cannot execute the closing logic for `h5py`, resulting in the exact "file signature not found" error you experienced.

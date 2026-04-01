@@ -1,0 +1,212 @@
+Looking at this error, it appears that one of the worker files is corrupted or incomplete (possibly due to a worker process that didn't finish writing properly). The error "file signature not found" typically means the HDF5 file is corrupted or empty.
+
+Here's how to modify the script to handle this issue robustly:
+
+## 1. Add validation before joining files
+
+```python
+def validate_worker_files(worker_files):
+    """Validate all worker files before attempting to join them."""
+    valid_files = []
+    corrupted_files = []
+    
+    for worker_file in worker_files:
+        try:
+            with h5py.File(worker_file, 'r') as f:
+                # Check if file has expected structure
+                if 'layouts' in f and 'metadata' in f:
+                    valid_files.append(worker_file)
+                    logging.info(f"Validated worker file: {worker_file}")
+                else:
+                    logging.error(f"Worker file missing expected datasets: {worker_file}")
+                    corrupted_files.append(worker_file)
+        except Exception as e:
+            logging.error(f"Failed to open worker file {worker_file}: {e}")
+            corrupted_files.append(worker_file)
+    
+    return valid_files, corrupted_files
+```
+
+## 2. Modify the main function to handle failures gracefully
+
+```python
+def main():
+    # ... existing setup code ...
+    
+    try:
+        # Run multiprocessing
+        completed_count = run_multiprocessing(tasks, num_processes, output_file)
+        
+        # Validate worker files before joining
+        worker_files = [f'worker_{i}_{output_file}' for i in range(num_processes)]
+        valid_files, corrupted_files = validate_worker_files(worker_files)
+        
+        if corrupted_files:
+            logging.error(f"Found {len(corrupted_files)} corrupted worker files: {corrupted_files}")
+            # Try to recover data from valid files
+            if valid_files:
+                logging.info(f"Attempting to recover data from {len(valid_files)} valid files")
+            else:
+                logging.error("No valid worker files found. Cannot proceed.")
+                sys.exit(1)
+        
+        # Count actual completed optimizations from valid files
+        actual_completed = 0
+        for worker_file in valid_files:
+            try:
+                with h5py.File(worker_file, 'r') as f:
+                    actual_completed += f['layouts'].shape[0]
+            except Exception as e:
+                logging.error(f"Error counting layouts in {worker_file}: {e}")
+        
+        logging.info(f"Found {actual_completed} completed optimizations in valid files")
+        
+        if actual_completed == 0:
+            logging.error("No completed optimizations found. Exiting.")
+            sys.exit(1)
+        
+        # Join only valid files
+        if valid_files:
+            join_worker_files(valid_files, output_file, total_tasks)
+        else:
+            logging.error("No valid worker files to join")
+            sys.exit(1)
+            
+    except Exception as e:
+        logging.error(f"Fatal error in main: {e}")
+        raise
+    finally:
+        # Cleanup worker files
+        cleanup_worker_files(num_processes, output_file)
+```
+
+## 3. Add recovery mechanism for partial data
+
+```python
+def recover_partial_data(output_file, num_processes):
+    """Try to recover data from any existing worker files."""
+    recovered_data = []
+    worker_files = [f'worker_{i}_{output_file}' for i in range(num_processes)]
+    
+    for worker_file in worker_files:
+        if os.path.exists(worker_file):
+            try:
+                with h5py.File(worker_file, 'r') as f:
+                    layouts = f['layouts'][:]
+                    metadata = f['metadata'][:]
+                    recovered_data.append((layouts, metadata))
+                    logging.info(f"Recovered {len(layouts)} layouts from {worker_file}")
+            except Exception as e:
+                logging.error(f"Could not recover data from {worker_file}: {e}")
+    
+    if recovered_data:
+        # Save recovered data to a recovery file
+        recovery_file = f"{output_file}.recovered.h5"
+        with h5py.File(recovery_file, 'w') as f:
+            all_layouts = np.vstack([d[0] for d in recovered_data])
+            all_metadata = np.vstack([d[1] for d in recovered_data])
+            
+            f.create_dataset('layouts', data=all_layouts, compression='gzip')
+            f.create_dataset('metadata', data=all_metadata, compression='gzip')
+            
+        logging.info(f"Saved {len(all_layouts)} recovered layouts to {recovery_file}")
+        return recovery_file
+    
+    return None
+```
+
+## 4. Add checkpointing to worker processes
+
+```python
+def worker_with_checkpointing(worker_id, task_queue, result_queue, output_file):
+    """Enhanced worker that saves progress periodically."""
+    checkpoint_interval = 10  # Save every 10 tasks
+    
+    layouts = []
+    metadata = []
+    worker_file = f'worker_{worker_id}_{output_file}'
+    
+    def save_checkpoint():
+        """Save current progress to worker file."""
+        if layouts:
+            try:
+                with h5py.File(worker_file, 'w') as f:
+                    f.create_dataset('layouts', data=np.array(layouts), 
+                                   compression='gzip', chunks=True, maxshape=(None, None))
+                    f.create_dataset('metadata', data=np.array(metadata), 
+                                   compression='gzip', chunks=True, maxshape=(None, 3))
+                logging.debug(f"Worker {worker_id}: Saved checkpoint with {len(layouts)} layouts")
+            except Exception as e:
+                logging.error(f"Worker {worker_id}: Failed to save checkpoint: {e}")
+    
+    task_count = 0
+    while True:
+        task = task_queue.get()
+        if task is None:
+            break
+            
+        farm_id, turbine_type, seed = task
+        try:
+            result = optimize_single_layout(farm_id, turbine_type, seed)
+            if result is not None:
+                layout, aep = result
+                layouts.append(layout)
+                metadata.append([farm_id, turbine_type, seed])
+                result_queue.put((True, farm_id, turbine_type, seed))
+                
+                task_count += 1
+                if task_count % checkpoint_interval == 0:
+                    save_checkpoint()
+            else:
+                result_queue.put((False, farm_id, turbine_type, seed))
+        except Exception as e:
+            logging.error(f"Worker {worker_id} error: {e}")
+            result_queue.put((False, farm_id, turbine_type, seed))
+    
+    # Final save
+    save_checkpoint()
+    logging.info(f"Worker {worker_id} completed with {len(layouts)} layouts")
+```
+
+## 5. To recover your existing data:
+
+```python
+# Run this as a separate script to recover data
+def recover_existing_data():
+    import glob
+    
+    # Find all worker files
+    worker_files = glob.glob('worker_*_farm_layouts_50seeds.h5')
+    
+    valid_files, corrupted_files = validate_worker_files(worker_files)
+    
+    print(f"Found {len(valid_files)} valid files and {len(corrupted_files)} corrupted files")
+    
+    if valid_files:
+        # Create a recovery file
+        recovery_file = recover_partial_data('farm_layouts_50seeds.h5', len(worker_files))
+        if recovery_file:
+            print(f"Data recovered and saved to: {recovery_file}")
+    
+    # Show what was completed
+    for vf in valid_files:
+        try:
+            with h5py.File(vf, 'r') as f:
+                metadata = f['metadata'][:]
+                print(f"{vf}: {len(metadata)} layouts")
+                # You could analyze which farm/type/seed combinations were completed
+        except Exception as e:
+            print(f"Error reading {vf}: {e}")
+
+if __name__ == "__main__":
+    recover_existing_data()
+```
+
+These modifications will:
+1. Validate all worker files before attempting to join them
+2. Continue with partial data if some workers completed successfully
+3. Add checkpointing so workers save progress periodically
+4. Provide clear error messages about what failed
+5. Allow recovery of existing data from your current run
+
+The repeated "130 possible points..." messages suggest that some worker processes might have gotten stuck or were producing output without actually completing tasks, which could have led to the corrupted file.

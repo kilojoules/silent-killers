@@ -1,0 +1,126 @@
+### Diagnosis of the Issue
+
+The error **`OSError: Unable to synchronously open file (file signature not found)`** is HDF5's way of saying: *"I tried to open this file, but it is either empty, not an HDF5 file, or severely corrupted."*
+
+Here is exactly what happened based on your logs:
+1. Your script ran 3000 optimization tasks.
+2. The progress bar reached 100%, but the log right below it says: `Completed 2999/3000 optimizations successfully`. 
+3. This means **one** of your worker processes failed (likely due to an error, running out of memory, or being killed). 
+4. When a worker fails abruptly, it often leaves behind a zero-byte or corrupted `.h5` file because it never properly closed/flushed the file.
+5. Your main process then moved to the "joining" phase. It blindly looped through all 3000 expected worker files. When it hit the corrupted file from the failed worker, `h5py.File(worker_file, 'r')` crashed the entire script.
+
+---
+
+### The Good News: Data Recovery
+
+**Yes, you can absolutely recover the missing data!** 
+
+Because the crash happened *after* the 9.5-hour optimization phase and *during* the joining phase, the 2999 successful worker files are still sitting perfectly intact on your hard drive. You do not need to rerun the heavy computation.
+
+You can write a quick, standalone script to join the files you already have, skipping the broken one:
+
+```python
+import h5py
+import glob
+import os
+
+# Update this to match your worker file naming pattern
+worker_files = glob.glob("worker_output_*.h5") 
+output_file = "recovered_final_layouts.h5"
+
+valid_count = 0
+invalid_count = 0
+
+with h5py.File(output_file, 'w') as h5_out:
+    for worker_file in worker_files:
+        # 1. Check if the file is a valid HDF5 file BEFORE opening it
+        if not h5py.is_hdf5(worker_file):
+            print(f"WARNING: Skipping corrupted/empty file: {worker_file}")
+            invalid_count += 1
+            continue
+            
+        # 2. Safely open and merge
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # YOUR MERGING LOGIC GOES HERE. For example:
+                # for key in h5_in.keys():
+                #     h5_in.copy(key, h5_out)
+                valid_count += 1
+        except Exception as e:
+            print(f"Failed to read {worker_file} during merge: {e}")
+            invalid_count += 1
+
+print(f"Recovery complete. Merged {valid_count} files. Skipped {invalid_count} files.")
+```
+
+---
+
+### How to Modify Your Main Script
+
+To prevent this from killing your script in the future, you should use `h5py.is_hdf5()`. This function checks the file signature safely without throwing a fatal exception.
+
+You asked how to **stop the process cleanly**, so here is the modification for your main script. Find the line `with h5py.File(worker_file, 'r') as h5_in:` (around line 448) and update the loop like this:
+
+#### Option 1: Stop Cleanly (As Requested)
+If you strictly want the script to halt and clean up if *any* file is missing or invalid:
+
+```python
+import h5py
+import os
+import sys
+
+def main():
+    # ... [your previous code] ...
+    
+    for worker_file in list_of_worker_files:
+        # Check if file exists
+        if not os.path.exists(worker_file):
+            print(f"CRITICAL ERROR: Worker file missing: {worker_file}", file=sys.stderr)
+            sys.exit(1) # Stop cleanly
+            
+        # Check if it is a valid HDF5 file
+        if not h5py.is_hdf5(worker_file):
+            print(f"CRITICAL ERROR: Worker file corrupted or empty: {worker_file}", file=sys.stderr)
+            sys.exit(1) # Stop cleanly
+            
+        # Safe to open now
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... your merging logic ...
+```
+
+#### Option 2: Graceful Skip (Highly Recommended)
+When running 9+ hour jobs, it is usually much better to **skip** the single broken file, merge the 2999 good ones, and report the missing data at the end, rather than halting the whole merge process.
+
+```python
+import h5py
+import os
+import logging
+
+def main():
+    # ... [your previous code] ...
+    
+    failed_files = []
+    
+    for worker_file in list_of_worker_files:
+        if not os.path.exists(worker_file) or not h5py.is_hdf5(worker_file):
+            logging.warning(f"Skipping invalid or missing worker file: {worker_file}")
+            failed_files.append(worker_file)
+            continue # Skip to the next file instead of crashing
+            
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... your merging logic ...
+        except Exception as e:
+            logging.error(f"Error merging {worker_file}: {e}")
+            failed_files.append(worker_file)
+            
+    if failed_files:
+        logging.warning(f"Merge completed, but {len(failed_files)} files were skipped.")
+        # You could optionally write the list of failed files to a text file here
+        # so you know exactly which seeds to rerun later.
+```
+
+### A Note on the "130 possible points..." logs
+Right before your script finished, it printed several lines of:
+`130 possible points, 50 wt, 2.6 points pr wt, 80(62%) unused points`
+This looks like an edge-case in your optimization logic (perhaps a farm layout where the algorithm couldn't place turbines correctly). It is highly likely that the specific seed that generated this text output is the same seed that crashed the worker and resulted in the corrupted `.h5` file.

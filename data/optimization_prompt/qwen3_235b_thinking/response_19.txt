@@ -1,0 +1,121 @@
+Based on the error traceback and logs, here's a diagnosis and solution to reliably detect and handle invalid worker files:
+
+### Diagnosis
+1. **Core Issue**: 
+   - One worker file (likely the last one) is **corrupted or incomplete** (0 bytes or missing HDF5 signature)
+   - Error `OSError: Unable to synchronously open file (file signature not found)` occurs when main process tries to read this invalid file during aggregation
+   - The main process incorrectly assumed all 3000 files were valid because:
+     - It only checked for file *existence* (not validity)
+     - Workers reported "success" before file writing completed (common race condition)
+
+2. **Root Cause**:
+   - Workers likely wrote files **without atomicity guarantees**:
+     - File was visible to main process *before* HDF5 writing completed
+     - Worker process crashed/killed during file write (leaving incomplete file)
+   - Main process lacks **validation** of file integrity before processing
+
+3. **Critical Flaw in Current Logic**:
+   ```python
+   # Pseudo-code of current unsafe approach
+   if os.path.exists(worker_file):  # ❌ Only checks existence, not validity
+       with h5py.File(worker_file, 'r') as f:  # 💥 Crashes on invalid file
+           process(f)
+   ```
+
+### Solution: Modify Main Process Aggregation
+Add **explicit file validation** before processing. Replace your file-reading loop with this robust pattern:
+
+```python
+import os
+import h5py
+import sys
+
+# ... [existing code] ...
+
+def is_valid_hdf5(file_path: str) -> bool:
+    """Check if file is valid non-empty HDF5"""
+    if not os.path.exists(file_path):
+        return False
+    if os.path.getsize(file_path) == 0:
+        return False
+    try:
+        with h5py.File(file_path, 'r') as f:
+            f.keys()  # Minimal read to verify integrity
+        return True
+    except (OSError, IOError):
+        return False
+
+def main():
+    # ... [existing setup code] ...
+    
+    valid_results = []
+    for i, worker_file in enumerate(worker_files):
+        # 🔍 CRITICAL: Validate BEFORE processing
+        if not is_valid_hdf5(worker_file):
+            logging.error(f"INVALID WORKER FILE: {worker_file} (size={os.path.getsize(worker_file)})")
+            logging.critical("Aborting - worker file corruption detected. "
+                             "Re-run failed jobs using: "
+                             f"./retry_job.sh {i}")
+            sys.exit(1)  # Clean abort with error code
+        
+        # Safe to process now
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... [existing processing] ...
+            valid_results.append(result)
+    
+    # ... [continue with aggregation] ...
+```
+
+### Key Improvements
+1. **Pre-Read Validation**:
+   - Checks file size (0-byte files fail immediately)
+   - Attempts minimal read (`f.keys()`) to verify HDF5 structure
+   - Catches corruption *before* attempting full processing
+
+2. **Clean Failure**:
+   - Explicit error message showing problematic file
+   - Immediate exit with `sys.exit(1)` (no stack trace)
+   - Clear recovery instruction (re-run specific job)
+
+3. **Atomic Worker Fix (Recommended Addition)**:
+   Modify workers to write files atomically (prevents corruption at source):
+   ```python
+   # In worker process code
+   temp_path = worker_file + ".tmp"
+   with h5py.File(temp_path, 'w') as f:
+       # ... write data ...
+   os.replace(temp_path, worker_file)  # Atomic rename
+   ```
+   - Ensures main process only sees **complete files**
+   - Uses OS-level atomic rename (works on Linux/macOS)
+
+### Why This Works
+| Scenario | Old Approach | New Approach |
+|----------|--------------|--------------|
+| Corrupted file | Crashes with unhandled exception | Detects before processing → clean abort |
+| 0-byte file | Fails during read | Catches in size check |
+| Partial write | Seen as "complete" by main process | Never visible (with atomic write) |
+| Recovery | Manual file hunting | Logs exact failed job ID |
+
+### Recovery Steps for Current Issue
+1. Identify the corrupted file from your logs:
+   ```bash
+   # Check sizes of all worker files (example pattern)
+   ls -l worker_*.h5 | awk '$5 == 0 {print $9}'
+   ```
+2. Re-run **only the failed job** (use job ID from error logs)
+3. Re-aggregate results (your modified script will now validate files)
+
+> 💡 **Pro Tip**: Add this to your worker launch script to prevent future corruption:
+> ```bash
+> # worker_launcher.sh
+> python worker.py "$@" && mv "$OUTPUT.tmp" "$OUTPUT"  # Atomic publish
+> ```
+
+This solution guarantees:
+1. Immediate detection of invalid files
+2. Clean abort with actionable error
+3. Prevention of partial-file processing
+4. Simple recovery path (re-run single job)
+
+The critical change is moving from *existence checks* to *integrity validation* before file processing – a standard pattern in reliable distributed systems. Combined with atomic writes in workers, this eliminates the race condition causing your corruption.

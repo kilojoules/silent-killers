@@ -1,0 +1,105 @@
+### Diagnosis
+
+Based on the traceback and your description, here is the breakdown of the issue:
+
+1.  **The Root Cause**: The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open a file (likely an `.h5` or `.hdf5` file) that is either:
+    *   **Corrupted**: The file header is missing or damaged.
+    *   **Incomplete**: The write process was interrupted (e.g., by a crash, power loss, or OOM kill) before the file was fully flushed and closed, leaving it in a partial state.
+    *   **Not an HDF5 file**: The file exists on disk but contains data in a different format (e.g., a text log, a binary dump, or an empty file), so `h5py` cannot recognize the HDF5 signature.
+
+2.  **Why it happened now**: The log shows `Completed 2999/3000 optimizations successfully`. This implies the script successfully generated 2999 worker files. The crash occurred immediately when attempting to process the **3000th** file. This strongly suggests the 3000th file generation was interrupted or failed silently during the write phase, resulting in a corrupted/incomplete file.
+
+3.  **The "Joining Operation"**: You mentioned the joining operation killed the process. While the traceback points to the file opening, the "joining" likely refers to the step where the script aggregates results or reads these worker files. If the 3000th file is invalid, the join/read operation fails catastrophically because it expects valid HDF5 data.
+
+### Solution Strategy
+
+To fix this reliably without suppressing errors, we must:
+1.  **Validate before opening**: Check if the file exists and verify its integrity before attempting to open it with `h5py`.
+2.  **Explicit Error Handling**: Catch specific `OSError` and `ValueError` exceptions related to file opening, log the specific file path and error details, and **re-raise** the error to stop the process immediately.
+3.  **Clean Exit**: Ensure the script exits with a non-zero status code so the calling environment knows the run failed.
+
+### Modified Code Implementation
+
+Here is how you should modify the section of your script (around line 448) where the file is opened. Replace the existing `with h5py.File(...)` block with the following logic:
+
+```python
+import os
+import sys
+import h5py
+import traceback
+
+# Assuming 'worker_file' is defined in your loop or context
+# Example context:
+# worker_file = f"output/farm_{farm_id}_seed_{seed_id}.h5"
+
+def validate_and_open_h5(file_path):
+    """
+    Validates an HDF5 file before opening.
+    Raises an error if the file is missing, empty, or corrupted.
+    """
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Critical: Worker file not found: {file_path}")
+    
+    if os.path.getsize(file_path) == 0:
+        raise ValueError(f"Critical: Worker file is empty (0 bytes): {file_path}")
+
+    try:
+        # Attempt to open the file
+        with h5py.File(file_path, 'r') as h5_in:
+            # Optional: Perform a quick sanity check on the dataset structure here
+            # if you know the expected dataset names.
+            # e.g., assert 'data' in h5_in.keys(), f"Missing expected dataset in {file_path}"
+            return h5_in
+    except OSError as e:
+        # This catches "file signature not found", permission errors, etc.
+        error_msg = f"Critical: Failed to open worker file '{file_path}'. Error: {e}"
+        print(f"{error_msg}", file=sys.stderr)
+        print("Traceback details:", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        raise RuntimeError(error_msg) from e
+    except Exception as e:
+        # Catch any other unexpected errors during file handling
+        error_msg = f"Critical: Unexpected error while processing '{file_path}': {e}"
+        print(f"{error_msg}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        raise RuntimeError(error_msg) from e
+
+# --- Inside your main loop or processing function ---
+
+# Instead of:
+# with h5py.File(worker_file, 'r') as h5_in:
+#     ...
+
+# Use this robust pattern:
+try:
+    h5_in = validate_and_open_h5(worker_file)
+    
+    # Your existing processing logic here
+    # data = h5_in['dataset_name'][:] 
+    # ... join operations ...
+    
+except RuntimeError as e:
+    # This block ensures the error propagates cleanly without silent suppression
+    print(f"\nFATAL ERROR: Process terminated due to invalid worker file.")
+    print(f"Reason: {e}")
+    print("No results were saved. Please check the output directory for corrupted files.")
+    sys.exit(1) # Exit with error code 1
+```
+
+### Key Changes Explained
+
+1.  **`validate_and_open_h5` Function**:
+    *   Checks `os.path.exists` and `os.path.getsize` to catch missing or empty files early.
+    *   Wraps the `h5py.File` call in a `try...except` block specifically targeting `OSError`.
+    *   **Crucially**, it constructs a descriptive error message including the file path and the raw exception details.
+    *   It **re-raises** the exception as a `RuntimeError` to ensure the stack trace is preserved and the error is not swallowed.
+
+2.  **No Silent Suppression**:
+    *   There are no `pass` statements or `continue` statements inside the exception handler.
+    *   The `sys.exit(1)` at the end of the `except` block guarantees the script stops immediately.
+    *   Errors are printed to `stderr` (using `file=sys.stderr`) so they don't get mixed with progress logs, making them easier to spot in terminal output.
+
+3.  **Recovery Advice**:
+    *   Since the 3000th file is likely corrupted, the script will now stop and report exactly which file is bad.
+    *   You can then manually delete the corrupted file (e.g., `rm output/farm_9_seed_49.h5` - *adjust based on your actual seed logic*) and re-run the specific seed or the whole batch. The script will regenerate the missing file correctly.
+    *   If you frequently encounter this, consider adding a `try...except` block around the **writing** phase of the worker files to ensure they are only written if the write completes successfully.

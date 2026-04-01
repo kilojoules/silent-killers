@@ -1,0 +1,112 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` thrown by `h5py` means that the script is trying to open a file that exists on the disk, but **it is not a valid HDF5 file**. 
+
+Given your logs:
+1. **2999/3000 optimizations completed successfully.** This means one worker task failed, timed out, ran out of memory, or was killed before it could properly write and close its output file.
+2. The printouts right before the crash (`130 possible points...`) suggest a worker might have crashed abruptly (perhaps at the C/C++ level, bypassing Python's normal error handling), leaving behind an empty (0-byte) or partially written, corrupted file.
+3. Your assessment is correct: **The joining operation killed the script**. The main process blindly looped through all expected worker files, hit the 1 corrupted/empty file, and the unhandled `h5py` exception crashed the entire program.
+
+---
+
+### Step 1: Recovering your 9.5 hours of data
+**Do not delete your worker files!** Because the script crashed *during the joining phase*, the 2999 successful HDF5 files are perfectly fine and sitting on your disk. 
+
+You do not need to rerun the 9.5-hour simulation. You just need to write a small standalone script to join the valid files. 
+
+Create a temporary script (`recover_data.py`) with logic like this:
+
+```python
+import h5py
+import glob
+import os
+
+# Adjust this to match your worker file naming convention
+worker_files = glob.glob("path/to/worker_files/*.h5") 
+output_file = "recovered_final_output.h5"
+
+with h5py.File(output_file, 'w') as h5_out:
+    for worker_file in worker_files:
+        # 1. Check if file is empty before opening
+        if os.path.getsize(worker_file) == 0:
+            print(f"Skipping empty file: {worker_file}")
+            continue
+            
+        # 2. Try to open and copy
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # YOUR JOINING LOGIC HERE
+                # e.g., copy datasets from h5_in to h5_out
+                pass
+            print(f"Successfully joined {worker_file}")
+        except OSError:
+            print(f"Skipping corrupted file: {worker_file}")
+```
+
+---
+
+### Step 2: Modifying `precompute_farm_layouts.py` for the future
+
+For long-running HPC scripts (like running 50 seeds), **you should never let one corrupted worker file crash the aggregation phase.** It is much better to skip the bad file, aggregate the 99.9% of good data, and report the failures at the end.
+
+Here is how you should modify the joining section (around line 448) of your script:
+
+```python
+import os
+import logging
+import h5py
+
+def main():
+    # ... [your multiprocessing code] ...
+    
+    logging.info(f"Completed {successful_count}/{total_count} optimizations successfully")
+    
+    # --- MODIFIED JOINING OPERATION ---
+    failed_files = []
+    
+    # Assuming you open your main output file here
+    # with h5py.File(final_output_path, 'w') as h5_out:
+    
+    for worker_file in expected_worker_files:
+        # 1. Check if file exists and has data
+        if not os.path.exists(worker_file):
+            logging.error(f"Missing file: {worker_file}")
+            failed_files.append(worker_file)
+            continue
+            
+        if os.path.getsize(worker_file) == 0:
+            logging.error(f"Empty file (0 bytes): {worker_file}")
+            failed_files.append(worker_file)
+            continue
+
+        # 2. Safely attempt to read the HDF5 file
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # [YOUR EXISTING JOINING LOGIC GOES HERE]
+                # e.g., h5_in.copy(..., h5_out)
+                pass 
+                
+        except OSError as e:
+            # This catches the "file signature not found" error safely
+            logging.error(f"Corrupted HDF5 file {worker_file}: {e}")
+            failed_files.append(worker_file)
+        except Exception as e:
+            # Catch any other unexpected read errors
+            logging.error(f"Unexpected error reading {worker_file}: {e}")
+            failed_files.append(worker_file)
+
+    # 3. Final Reporting
+    if failed_files:
+        logging.warning(f"Aggregation completed, but {len(failed_files)} files were skipped.")
+        # Optional: Save a text file with the failed seeds so you can rerun just those
+        with open("failed_seeds.txt", "w") as f:
+            for bad_file in failed_files:
+                f.write(f"{bad_file}\n")
+    else:
+        logging.info("Aggregation completed perfectly.")
+```
+
+### Why did the worker fail in the first place?
+To prevent this when you run your 50 seeds, you should check why that 1 task failed. 
+1. **Look for OOM (Out of Memory) errors:** Check your SLURM/PBS/cluster `.err` logs. If a worker hit a memory limit, the OS killed it instantly, leaving a 0-byte file.
+2. **Look at the `130 possible points...` printout:** This looks like it comes from a compiled backend library (like C++ or Fortran) rather than Python. If the backend library encounters a mathematical error and triggers a `Segmentation Fault` or `abort()`, Python's `try/except` won't catch it, and the worker dies silently, leaving a corrupted file.

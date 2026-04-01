@@ -1,0 +1,117 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic HDF5 error. It indicates that the file `worker_file` exists on the disk, but it **does not have the header/metadata required for a valid HDF5 file.**
+
+**The most likely causes are:**
+1.  **Partial Write/Crash:** A worker process was killed (e.g., by an Out-of-Memory (OOM) killer or a cluster timeout) while it was in the middle of writing the file.
+2.  **Zero-byte File:** The file was created but the worker process crashed before writing any data to it.
+3.  **File System Latency:** On high-performance computing (HPC) clusters, there is sometimes a delay between a file being closed by a worker node and its contents being fully synced/visible to the head node (NFS/Lustre caching issues).
+4.  **The "2999/3000" Clue:** Your log says `Completed 2999/3000`. This confirms that **exactly one worker failed** or exited improperly. The script proceeded to the "merging" phase anyway, tried to open the result of that failed worker, and crashed.
+
+---
+
+### How to Recover the Missing Data
+Since you have 2999 successful results, you don't want to restart from scratch.
+1.  **Identify the broken file:** Run `ls -l` on your temporary worker directory. Look for a file with **0 bytes** or a significantly smaller size than the others.
+2.  **Validate manually:** You can run this snippet in a python shell to find the culprit:
+    ```python
+    import h5py
+    import os
+    for f in os.listdir('path_to_worker_files'):
+        if f.endswith('.h5'):
+            if not h5py.is_hdf5(f):
+                print(f"Corrupted file: {f}")
+    ```
+3.  **Rerun only the missing seed:** Once you identify the seed/farm type that failed, manually run the script for just that specific configuration.
+
+---
+
+### Script Modifications for Reliability
+
+To ensure this doesn't happen again, we need to add **validation**, **atomic writes**, and **graceful error handling**.
+
+#### 1. Use Atomic Writes in Workers
+Modify the worker function so it writes to a temporary name and only renames it to `.h5` upon successful completion. This ensures the main script never tries to read a partial file.
+
+```python
+# Inside your worker function
+import os
+import tempfile
+
+def worker_task(args):
+    temp_path = f"worker_{args.id}.h5.tmp"
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # ... perform optimization and save ...
+            pass
+        
+        # Only rename if writing was successful
+        final_path = temp_path.replace(".tmp", "")
+        os.rename(temp_path, final_path)
+        return True
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        return False
+```
+
+#### 2. Validate Files Before Opening (The "Merge" Phase)
+In your `main()` function, add a check using `h5py.is_hdf5()` before attempting to open the file.
+
+```python
+# Inside your main() merging loop
+for worker_file in worker_files:
+    if not os.path.exists(worker_file):
+        print(f"CRITICAL: {worker_file} is missing!")
+        continue
+        
+    if not h5py.is_hdf5(worker_file):
+        print(f"CRITICAL: {worker_file} is corrupted (invalid HDF5 signature).")
+        # Instead of crashing, we skip or flag it
+        continue 
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... merge data ...
+            pass
+    except Exception as e:
+        print(f"Failed to read {worker_file}: {e}")
+```
+
+#### 3. Strict Multiprocessing Error Detection
+If you are using `multiprocessing.Pool`, ensure you are checking the results. If one worker fails, you should stop immediately rather than trying to merge.
+
+```python
+# Instead of just letting the pool run:
+results = [pool.apply_async(worker_func, (args,)) for args in task_list]
+
+for r in results:
+    try:
+        r.get() # This will re-raise any exception caught in the worker
+    except Exception as e:
+        print(f"Worker failed with error: {e}")
+        pool.terminate()
+        sys.exit(1)
+```
+
+#### 4. Add a "Retry" or "Resume" logic
+Since your tasks take a long time (9+ hours), modify the script to check if a valid output file already exists for a specific seed/farm. If `h5py.is_hdf5(expected_file)` is true, skip that task. This allows you to simply restart the script, and it will only process the 1 missing seed.
+
+### Recommended "Quick Fix" for the current script:
+Wrap the failing block in a `try-except` and a check:
+
+```python
+# line 448 modification
+if not h5py.is_hdf5(worker_file):
+    logging.error(f"File {worker_file} is invalid. Skipping to preserve progress.")
+    continue
+
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... existing logic ...
+except OSError as e:
+    logging.error(f"Could not open {worker_file}: {e}")
+    continue
+```
+
+This will allow the script to finish merging the 2999 successful files into your final database, even if one is missing.

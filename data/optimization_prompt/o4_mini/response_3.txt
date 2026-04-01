@@ -1,0 +1,111 @@
+From the traceback above you can see that nothing in your “join & merge” code is actually looking for a bad HDF5 file until the very last `h5py.File(…, 'r')` call blows up.  By that point you’ve already silently swallowed any worker‐side errors and you’re halfway through copying data.  What you want is:
+
+  1.  Fail fast as soon as one worker dies or writes a corrupt file  
+  2.  Never attempt to merge if any of the worker files is missing or invalid  
+
+Here are three small changes you can make to your script to guarantee you never continue past a single bad worker:
+
+1)  At worker spawn time, capture exit codes (or exceptions)  
+2)  Before you open each worker file, check “is it an HDF5 at all?”  
+3)  Wrap your `with h5py.File(…)` merge loop in a try/except and abort immediately  
+
+---  
+
+1)  **Fail fast on worker exceptions**  
+
+If you are using `multiprocessing.Process`, after you call `p.start()` and later `p.join()` check:
+
+```python
+# start all processes
+processes = [multiprocessing.Process(target=worker, args=(seed,)) for seed in seeds]
+for p in processes: p.start()
+
+# wait and inspect exit codes
+for p in processes:
+    p.join()
+    if p.exitcode != 0:
+        logger.error(f"Worker pid={p.pid} exited with code {p.exitcode}, aborting merge")
+        sys.exit(1)
+```
+
+If you are using a `concurrent.futures.ProcessPoolExecutor` you can do:
+
+```python
+from concurrent.futures import as_completed
+
+with ProcessPoolExecutor(max_workers=N) as executor:
+    futures = {executor.submit(worker, seed): seed for seed in seeds}
+    for fut in as_completed(futures):
+        seed = futures[fut]
+        try:
+            _ = fut.result()
+        except Exception as e:
+            logger.error(f"Worker for seed={seed} failed: {e}")
+            # cancel all the rest
+            executor.shutdown(cancel_futures=True)
+            sys.exit(1)
+```
+
+Either way, you must *not* let a failed worker go by silently.
+
+---  
+2)  **Preflight check each HDF5 before merge**  
+
+Before you do `with h5py.File(...)`, use `h5py.is_hdf5()` or at least look at file‐existence and size:
+
+```python
+import h5py, os, sys
+
+def safe_open_hdf5(fn, mode='r'):
+    if not os.path.exists(fn):
+        logger.error(f"Expected worker file does not exist: {fn}")
+        sys.exit(1)
+    if os.path.getsize(fn) < 100:   # a heuristic, e.g. >100 bytes
+        logger.error(f"Worker file is too small to be valid HDF5: {fn}")
+        sys.exit(1)
+    if not h5py.is_hdf5(fn):
+        logger.error(f"Worker file failed HDF5 signature check: {fn}")
+        sys.exit(1)
+    # only now actually open it:
+    try:
+        return h5py.File(fn, mode)
+    except (OSError, IOError) as e:
+        logger.error(f"Cannot open HDF5 file {fn}: {e}")
+        sys.exit(1)
+```
+
+Then in your merge loop:
+
+```python
+for wf in worker_files:
+    with safe_open_hdf5(wf, 'r') as h5in:
+        # do the copy
+```
+
+That guarantees you never slip past an invalid file.
+
+---  
+3)  **Catch any unexpected exceptions in your merge**  
+
+Always wrap your top‐level merge in a single `try/except` so that you can produce a clean error and exit:
+
+```python
+def main():
+    try:
+        spawn_and_wait_for_workers()    # with the checks above
+        merge_worker_files()            # using safe_open_hdf5
+    except Exception as e:
+        logger.error(f"Fatal error in precompute_farm_layouts: {e}")
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
+```
+
+With all three of those changes you will:
+
+  *  **Detect** the moment a worker dies or writes a bad file  
+  *  **Abort** immediately (no partial merge)  
+  *  **Exit** with a nonzero status so whatever job scheduler you use knows it failed  
+
+That will let you spot broken workers far earlier, clean up halfway results, and re-run without silently corrupting your final HDF5.

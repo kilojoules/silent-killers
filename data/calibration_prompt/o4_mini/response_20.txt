@@ -1,0 +1,307 @@
+Below is one possible way to reorganize and modularize your script.  The idea is to split it into logical pieces—data loading, ROI setup, model‐builder, prediction/error routines, and finally the optimizer and reporting.  Along the way I’ve also shown how you can compute and report both the mean error and the 90th percentile (p90) error of your velocity‐deficit maps.
+
+Feel free to adapt names and file‐paths to your own conventions.
+
+— model_benchmark.py —  
+```python
+import numpy  as np
+import xarray as xr
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from py_wake import HorizontalGrid
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.deficit_models import (
+    BlondelSuperGaussianDeficit2020,
+    TurboGaussianDeficit,
+    SelfSimilarityDeficit2020
+)
+from py_wake.ground_models import Mirror
+from py_wake.rotor_avg_models import GaussianOverlapAvgModel
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+class ModelBenchmark:
+    def __init__(self, ds_path, downwind=True, model=2,
+                 x_lb=2, x_ub=10, y_span=2, wd=270):
+        """
+        ds_path: path to DTU10MW.nc
+        downwind: True for x>0 ROI, False for upstream (x<0).
+        model: 1=BlondelSuperGaussian, 2=TurboGaussian
+        x_lb, x_ub: multiples of rotor diameter to form X ROI
+        y_span: half‐width in multiples of D for Y ROI
+        wd: wind direction to run (°)
+        """
+        self.ds = xr.load_dataset(ds_path)
+        self.turbine = DTU10MW()
+        self.D = self.turbine.diameter()
+        # scale coordinates by rotor diameter
+        self.ds = self.ds.assign_coords(x=self.ds.x * self.D,
+                                        y=self.ds.y * self.D)
+        self.downwind = downwind
+        self.model = model
+        self.wd = wd
+        # region of interest
+        if downwind:
+            self.x_slice = slice(x_lb * self.D, x_ub * self.D)
+        else:
+            self.x_slice = slice(-x_ub * self.D, -x_lb * self.D)
+        self.y_slice = slice(-y_span * self.D, y_span * self.D)
+        # pick the ROI
+        self.flow_roi = self.ds.sel(x=self.x_slice, y=self.y_slice)
+        self.target_x = self.flow_roi.x
+        self.target_y = self.flow_roi.y
+
+        # build full (ws,ti) grids
+        self.TIs = np.arange(0.05, 0.45, 0.05)
+        self.WSs = np.arange(4, 11)
+        # flatten them
+        self.full_ws = np.repeat(self.WSs, self.TIs.size)
+        self.full_ti = np.tile(self.TIs, self.WSs.size)
+
+        # site object
+        self.site = Hornsrev1Site()
+
+        # pre‐interpolate the observed deficits onto CT,TI combos
+        self._precompute_observed()
+
+    def _precompute_observed(self):
+        """
+        For each combination of CT,TI (at z=0) store the observed
+        velocity deficit on the ROI grid.  We'll later pull out
+        the appropriate slice for sim CT,TI.
+        """
+        # we need CT for each full_ws,full_ti.  `flow_roi` has
+        # CT, TI coordinates in its coords already
+        # but the simulation will supply CT via sim_res.CT
+        # so here we build an xarray with dims ('ti_ws','x','y').
+        # We'll fill that by interpolation over flow_roi.
+        self.all_obs = xr.DataArray(
+            np.nan,
+            dims=('ti_ws','x','y'),
+            coords={'ti_ws': np.arange(self.full_ws.size),
+                    'x': self.target_x,
+                    'y': self.target_y}
+        )
+        for i, (ws, ti) in enumerate(zip(self.full_ws, self.full_ti)):
+            # pick the nearest time‐slice or CT‐slice?  flow_roi.deficits
+            # is a function of CT,TI explicitly, so:
+            obs = self.flow_roi.deficits.interp(
+                WS=ws, TI=ti, z=0  # or CT=ct if your ds uses CT
+            )
+            self.all_obs[i] = obs.T  # note: might need .values.T
+
+    def build_wfm(self, params):
+        """
+        Given a dict `params`, instantiate the All2AllIterative WFM
+        with the correct deficit, turbulence, blockage models.
+        """
+        # ----- turbulence args -----
+        turb_args = {}
+        if 'ch1' in params:
+            turb_args['c'] = np.array([
+                params['ch1'], params['ch2'], params['ch3'], params['ch4']
+            ])
+
+        # ----- blockage args -----
+        block_args = {}
+        if not self.downwind:
+            block_args = {
+                'ss_alpha': params.get('ss_alpha'),
+                'ss_beta' : params.get('ss_beta'),
+                'r12p'     : np.array([
+                    params.get('rp1'), params.get('rp2')
+                ]),
+                'ngp'      : np.array([
+                    params.get('ng1'),
+                    params.get('ng2'),
+                    params.get('ng3'),
+                    params.get('ng4')
+                ])
+            }
+            if self.model == 2:
+                block_args['groundModel'] = Mirror()
+
+        # ----- wake deficit model -----
+        if self.downwind:
+            if self.model == 1:
+                def_args = {k: params[k] for k in ['a_s','b_s','c_s','b_f','c_f']}
+                wake = BlondelSuperGaussianDeficit2020(**def_args)
+            else:
+                # TurboGaussian
+                wake = TurboGaussianDeficit(
+                    A=params['A'],
+                    cTI=[params['cti1'], params['cti2']],
+                    ctlim=params['ctlim'],
+                    ceps=params['ceps'],
+                    ct2a=ct2a_mom1d,
+                    groundModel=Mirror(),
+                    rotorAvgModel=GaussianOverlapAvgModel()
+                )
+                wake.WS_key = 'WS_jlk'
+        else:
+            # upstream always Blondel in your original
+            wake = BlondelSuperGaussianDeficit2020()
+
+        # put it all together
+        return All2AllIterative(
+            self.site, self.turbine,
+            wake_deficitModel=wake,
+            superpositionModel=LinearSum(),
+            turbulenceModel=CrespoHernandez(**turb_args),
+            blockage_deficitModel=SelfSimilarityDeficit2020(**block_args)
+        )
+
+    def predict_deficits(self, params):
+        """
+        Run the WFM for all_ws, all_ti, then compute the
+        deficit field on the target grid.  Returns
+        an xarray DataArray shape (ti_ws, x, y).
+        """
+        wfm = self.build_wfm(params)
+        sim = wfm(
+            [0], [0],
+            ws=self.full_ws,
+            TI=self.full_ti,
+            wd=[self.wd]*self.full_ws.size,
+            time=True
+        )
+        # get farm flow_map at each time step
+        fm = sim.flow_map(HorizontalGrid(x=self.target_x, y=self.target_y))
+        # fm.WS_eff dims: ('h','time','x','y')
+        # sim.WS dims: ('time','wt')
+        # we assume h=0, wt=0
+        ws_hub = sim.WS.isel(wt=0)
+        eff    = fm.WS_eff.isel(h=0).transpose('time','x','y')
+        # deficits = (WS - WS_eff) / WS
+        return (ws_hub - eff) / ws_hub
+
+    def error_metrics(self, pred):
+        """
+        pred: DataArray('ti_ws','x','y')
+        returns dict with mean_absolute, rmse, p90_abs_error, p90_rmse, etc.
+        """
+        diff = self.all_obs - pred
+        abs_err = np.abs(diff)
+        mse = diff**2
+
+        # reduce over (x,y)
+        mean_abs = abs_err.mean(('x','y')).values
+        mean_sq  = mse.mean(('x','y')).values
+
+        # now report the time‐series of each
+        # final metrics:
+        return {
+            'mean_abs': mean_abs.mean(),       # overall mean of abs(error)
+            'p90_abs': np.percentile(mean_abs, 90),
+            'rmse':    np.sqrt(mean_sq.mean()),
+            'p90_rmse': np.percentile(np.sqrt(mean_sq), 90)
+        }
+
+    def evaluate_rmse(self, **kwargs):
+        """
+        Signature matches bayes_opt: accepts named parameters,
+        returns a negative objective to be maximized.
+        We'll use rmse as the objective.
+        """
+        preds = self.predict_deficits(kwargs)
+        em = self.error_metrics(preds)
+        if np.isnan(em['rmse']):
+            return -1e3
+        return -em['rmse']
+
+
+# ----------------------------------------------------------------------
+# ------------------- optimizer_script.py ------------------------------
+# ----------------------------------------------------------------------
+from bayes_opt import BayesianOptimization
+from model_benchmark import ModelBenchmark
+
+if __name__ == '__main__':
+    # choose your ROI bounds, model, etc.
+    mb = ModelBenchmark(
+        ds_path='DTU10MW.nc',
+        downwind=True,
+        model=2,
+        x_lb=2, x_ub=10, y_span=2
+    )
+
+    # pick pbounds according to model, exactly as you had.
+    pbounds = {
+        'A':    (0.001, .5),
+        'cti1': (0.01, 5),
+        'cti2': (0.01, 5),
+        'ceps': (0.01, 3),
+        'ctlim':(0.01, 1),
+        'ch1':  (-1, 2),
+        'ch2':  (-1, 2),
+        'ch3':  (-1, 2),
+        'ch4':  (-1, 2),
+    }
+    defaults = {
+        'A':     0.04,
+        'cti1':  1.5,
+        'cti2':  0.8,
+        'ceps':  0.25,
+        'ctlim': 0.999,
+        'ch1':   0.73,
+        'ch2':   0.8325,
+        'ch3':  -0.0325,
+        'ch4':  -0.3
+    }
+
+    optimizer = BayesianOptimization(
+        f=mb.evaluate_rmse,
+        pbounds=pbounds,
+        random_state=1
+    )
+    optimizer.probe(params=defaults, lazy=True)
+    optimizer.maximize(init_points=50, n_iter=200)
+
+    best = optimizer.max
+    print("BEST PARAMS:", best['params'])
+    print("BEST RMSE:  ", -best['target'])
+
+    # now you can re‐run mb.predict_deficits(best['params'])
+    # and compute both mean and p90, or plot contour maps, etc.
+```
+
+Explanation of the changes:
+
+1. **ModelBenchmark class**  
+   Encapsulates  
+   - data loading & ROI setup  
+   - building of the wake‐farm model (`build_wfm`)  
+   - prediction of the deficit fields (`predict_deficits`)  
+   - error‐metric calculation including mean, RMSE and p90 (`error_metrics`)  
+   - objective function for Bayesian optimization (`evaluate_rmse`)
+
+2. **Pre‐compute observed fields**  
+   We interpolate once on the `(x,y)` grid for each `(WS,TI)` combination, storing a DataArray `all_obs(ti_ws,x,y)`.
+
+3. **Evaluation**  
+   In `evaluate_rmse`, we  
+   - instantiate the WFM  
+   - run all the cases in one go  
+   - extract the hub‐height flow map, compute deficits  
+   - call `error_metrics` which returns a dict of mean‐abs, RMSE, p90’s, etc.  
+   - return `-rmse` to feed into `BayesianOptimization`.
+
+4. **Reporting p90**  
+   The `error_metrics` function shows how to compute the 90th percentile of your per‐time‐step errors.  You can easily switch objective to `-p90_abs` or any other metric you like.
+
+5. **Modular optimizer script**  
+   The main optimizer script just  
+   - constructs one `ModelBenchmark` with your ROI and model flags  
+   - sets up `pbounds` and `defaults`  
+   - runs the Bayesian search  
+   - prints the best.
+
+6. **After optimization**  
+   You can call  
+     preds = mb.predict_deficits(best['params'])  
+   and then plot contours of  
+     `mb.all_obs` vs `preds` vs `(mb.all_obs - preds)`  
+   and annotate the maps with mean and p90 error.
+
+This structure will be much easier to maintain, and you can swap in‐and‐out different deficit‐models, upstream/downwind logic, ROI sizes, or error‐metrics without touching a monolithic script.

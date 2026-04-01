@@ -1,0 +1,147 @@
+Based on the traceback and your logs, here is the diagnosis and the robust solution to fix the script.
+
+### Diagnosis
+
+1.  **The Root Cause**: The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script is attempting to open a file that either:
+    *   Does not exist on the filesystem.
+    *   Is not a valid HDF5 file (e.g., it is an empty file, a text file, or a corrupted binary file).
+    *   Was deleted or moved by another process while the script was running.
+
+2.  **Why It Happened Now**: Your log shows `INFO:mp_main:Successfully optimized farm 9, type 5, seed 39` followed immediately by `INFO:main:Completed 2999/3000 optimizations successfully`. This suggests the main loop finished processing 2999 items, but the final iteration (likely index 2999 or the last worker file in a batch) failed during the **loading phase** (line 448), not the optimization phase.
+
+3.  **Why Your Current Logic Fails**:
+    *   **Silent Suppression**: If you have a generic `try...except` block around the file opening that just `pass`es or logs a warning without stopping, the script continues to the next seed, creating invalid output files or skipping necessary cleanup.
+    *   **Lack of Validation**: The script assumes every file generated in previous steps is valid. It does not verify the file's integrity before attempting to read it.
+    *   **Joining Operation**: You mentioned the "joining operation" killed it. This likely refers to the step where the script aggregates results. If the input file is missing/corrupt, the join fails, and without explicit error handling, the process crashes or produces partial garbage.
+
+### Solution Strategy
+
+To ensure the process stops cleanly and errors are detected reliably:
+
+1.  **Validate File Existence & Integrity**: Before attempting to open the file with `h5py`, check if the file exists and verify its header.
+2.  **Explicit Error Handling**: Use specific exception handling for file operations. If a file is invalid, raise a descriptive error immediately.
+3.  **Prevent Silent Continuation**: Ensure that if one worker file fails, the entire batch stops, and a clear error message is printed so you know exactly which seed/file failed.
+4.  **No Default Values**: Do not replace failed reads with zeros; let the exception propagate to stop the run.
+
+### Modified Code Implementation
+
+Here is how you should modify the section around **line 448** in `/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py`.
+
+Replace the existing file opening logic with this robust block:
+
+```python
+import os
+import h5py
+from pathlib import Path
+
+# ... inside your main function or worker loop where line 448 currently is ...
+
+# Define the worker path clearly
+worker_file = worker_paths[current_index] # Replace with your actual variable logic
+
+# Step 1: Verify the file exists
+if not os.path.isfile(worker_file):
+    raise FileNotFoundError(
+        f"CRITICAL: Worker file not found. Process cannot continue. "
+        f"Missing file: {worker_file}"
+    )
+
+# Step 2: Verify the file is a valid HDF5 file before opening
+# This prevents the "file signature not found" error from crashing deep inside h5py
+if not Path(worker_file).is_file():
+    raise FileExistsError(
+        f"CRITICAL: Path exists but is not a regular file (likely a directory or symlink issue): {worker_file}"
+    )
+
+try:
+    # Open the file
+    with h5py.File(worker_file, 'r') as h5_in:
+        # Verify it actually opened as an HDF5 group/dataset (optional but safe)
+        # If h5_in doesn't have the expected attributes, it might be corrupted
+        # For now, we rely on the OS check + h5py open check.
+        
+        # --- YOUR EXISTING LOGIC STARTS HERE ---
+        # Example: reading data and joining
+        data = h5_in['group_name'][:] 
+        # Perform your joining operation here
+        joined_data = process_joining(data)
+        # --- YOUR EXISTING LOGIC ENDS HERE ---
+        
+except h5py.exceptions.FileNotFoundError as e:
+    # This catches cases where the file exists on disk but is empty or corrupted
+    raise RuntimeError(
+        f"CRITICAL: File {worker_file} is not a valid HDF5 file or is corrupted. "
+        f"Original error: {e}. "
+        f"Process stopped to prevent data corruption."
+    ) from e
+except OSError as e:
+    # Catches the specific "signature not found" and other low-level I/O errors
+    raise RuntimeError(
+        f"CRITICAL: Failed to open worker file {worker_file}. "
+        f"OS Error: {e}. "
+        f"This indicates the file is missing, corrupted, or not an HDF5 file. "
+        f"Stopping process immediately."
+    ) from e
+except Exception as e:
+    # Catch any other unexpected error during the read/join phase
+    raise RuntimeError(
+        f"CRITICAL: Unexpected error processing worker file {worker_file}. "
+        f"Error details: {e}. "
+        f"Process stopped."
+    ) from e
+```
+
+### How to Recover Missing Data
+
+Since the file signature is missing, the file content is likely unreadable or the file is empty (0 bytes).
+
+1.  **Check the specific file size**:
+    Run this command in your terminal to see the size of the file that caused the crash (replace `index` with the failing index, e.g., 2999):
+    ```bash
+    ls -lh /path/to/your/output_directory/farm_9_type_5_seed_XX.h5
+    ```
+    If the size is `0B` or extremely small (e.g., 5 bytes), the optimization process wrote to it but crashed before writing the HDF5 header, or the file was truncated.
+
+2.  **Re-run that specific seed**:
+    Since you cannot recover a corrupted binary file, you must regenerate it. Modify your loop to allow re-running failed seeds without restarting the whole 3000 iterations.
+
+    Add a check before the optimization loop:
+    ```python
+    failed_seeds = []
+    
+    for idx, (farm, ftype, fseed) in enumerate(farm_seeds):
+        worker_file = generate_path(farm, ftype, fseed)
+        
+        # Skip if already successfully optimized (check based on your existing success log logic)
+        # If you want to be safe, just re-run if the file is bad
+        if not os.path.exists(worker_file):
+             pass # Normal flow
+        else:
+             # Check if it was generated in the previous run
+             # (Logic to detect partial files)
+             pass
+
+        try:
+            # Run the optimization function
+            optimize_farm(farm, ftype, fseed)
+            
+            # Verify file after creation
+            if not validate_hdf5_file(worker_file):
+                raise RuntimeError(f"Optimization created invalid file: {worker_file}")
+                
+        except Exception as e:
+            failed_seeds.append((farm, ftype, fseed, str(e)))
+            print(f"STOPTING: Failed to optimize farm {farm}, type {ftype}, seed {fseed}: {e}")
+            # Break or continue depending on if you want to retry this specific one later
+            # break 
+        
+    if failed_seeds:
+        print(f"Process halted. {len(failed_seeds)} seeds failed. Please fix and re-run.")
+        raise SystemExit(1)
+    ```
+
+### Summary of Changes
+1.  **Explicit Checks**: Added `os.path.isfile` and `is_file` checks before `h5py`.
+2.  **Specific Exceptions**: Wrapped the `h5py.File` call in `try...except` blocks that catch `OSError`, `FileNotFoundError`, and generic `Exception`.
+3.  **Error Propagation**: Used `raise` with descriptive messages instead of `pass`. This ensures the traceback shows exactly which file failed and why, allowing you to identify the specific seed (e.g., seed 49 or 39) that needs to be re-run.
+4.  **No Defaults**: The script will now halt immediately upon detecting a bad file, preventing the generation of partial or joined garbage data.

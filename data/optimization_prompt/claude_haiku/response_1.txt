@@ -1,0 +1,218 @@
+# Diagnosis
+
+The issue is clear: **one or more worker output files are corrupted** (incomplete HDF5 files). This happens when:
+
+1. A worker process crashes/is killed mid-write
+2. The file wasn't flushed to disk before termination
+3. The main process tries to read an incomplete file
+
+The error occurs **after 2999/3000 optimizations complete**, suggesting a worker crashed during the final write operation.
+
+---
+
+# Solution: Robust Error Handling & Recovery
+
+Here's how to modify your script:
+
+```python
+import h5py
+import os
+from pathlib import Path
+import logging
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, min_size_bytes=1024):
+    """
+    Validate that an HDF5 file is readable and not corrupted.
+    
+    Args:
+        filepath: Path to the HDF5 file
+        min_size_bytes: Minimum expected file size (corruption indicator)
+    
+    Returns:
+        tuple: (is_valid, error_message)
+    """
+    try:
+        # Check if file exists and has reasonable size
+        if not os.path.exists(filepath):
+            return False, f"File does not exist: {filepath}"
+        
+        file_size = os.path.getsize(filepath)
+        if file_size < min_size_bytes:
+            return False, f"File too small ({file_size} bytes), likely incomplete"
+        
+        # Try to open and verify structure
+        with h5py.File(filepath, 'r') as f:
+            # Attempt to read the file structure
+            _ = list(f.keys())
+            # Try to access the first dataset to ensure it's readable
+            if len(f.keys()) > 0:
+                first_key = list(f.keys())[0]
+                _ = f[first_key].shape
+        
+        return True, "Valid"
+    
+    except (OSError, ValueError, KeyError) as e:
+        return False, f"HDF5 read error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
+def collect_worker_results(worker_files, remove_corrupted=False):
+    """
+    Safely collect results from worker files with validation.
+    
+    Args:
+        worker_files: List of worker file paths
+        remove_corrupted: If True, delete corrupted files
+    
+    Returns:
+        tuple: (valid_files, corrupted_files_info)
+    """
+    valid_files = []
+    corrupted_files = {}
+    
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        
+        if is_valid:
+            valid_files.append(worker_file)
+            logger.info(f"✓ Valid: {worker_file}")
+        else:
+            corrupted_files[worker_file] = error_msg
+            logger.error(f"✗ Corrupted: {worker_file} - {error_msg}")
+            
+            if remove_corrupted:
+                try:
+                    os.remove(worker_file)
+                    logger.warning(f"  Removed corrupted file: {worker_file}")
+                except Exception as e:
+                    logger.error(f"  Failed to remove file: {e}")
+    
+    return valid_files, corrupted_files
+
+
+def main():
+    # ... your existing code ...
+    
+    # After multiprocessing completes:
+    worker_files = [...]  # Your list of worker output files
+    
+    logger.info("=" * 60)
+    logger.info("VALIDATING WORKER OUTPUT FILES")
+    logger.info("=" * 60)
+    
+    # Validate all worker files
+    valid_files, corrupted_files = collect_worker_results(
+        worker_files, 
+        remove_corrupted=False  # Set to True if you want auto-cleanup
+    )
+    
+    # Report status
+    logger.info(f"\nValidation Summary:")
+    logger.info(f"  Valid files: {len(valid_files)}/{len(worker_files)}")
+    logger.info(f"  Corrupted files: {len(corrupted_files)}")
+    
+    if corrupted_files:
+        logger.warning("\nCorrupted files detected:")
+        for filepath, error in corrupted_files.items():
+            logger.warning(f"  - {filepath}: {error}")
+        
+        # STOP HERE - don't attempt to merge
+        logger.error("\n" + "=" * 60)
+        logger.error("FATAL: Cannot proceed with corrupted worker files!")
+        logger.error("=" * 60)
+        logger.error("\nOptions:")
+        logger.error("1. Re-run the optimization for failed seeds")
+        logger.error("2. Check system resources (disk space, memory)")
+        logger.error("3. Increase worker timeout/memory limits")
+        
+        # Optionally save report
+        with open("validation_report.txt", "w") as f:
+            f.write("Corrupted Files Report\n")
+            f.write("=" * 60 + "\n")
+            for filepath, error in corrupted_files.items():
+                f.write(f"{filepath}: {error}\n")
+        
+        raise RuntimeError(f"{len(corrupted_files)} corrupted worker files detected")
+    
+    # Safe to proceed with merging
+    logger.info("\n✓ All worker files validated successfully!")
+    
+    # Now safely merge files
+    for worker_file in valid_files:
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # Your merge logic here
+                pass
+        except Exception as e:
+            logger.error(f"Error merging {worker_file}: {e}")
+            raise
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+# Additional Recommendations
+
+## 1. **Prevent Worker Crashes** (in your multiprocessing code):
+
+```python
+def worker_task_wrapper(task_args):
+    """Wrapper to catch and log worker errors gracefully"""
+    try:
+        result = your_optimization_function(task_args)
+        return result
+    except Exception as e:
+        logger.error(f"Worker failed: {e}", exc_info=True)
+        # Return error indicator instead of crashing
+        return {"status": "FAILED", "error": str(e), "args": task_args}
+```
+
+## 2. **Use Checksums**:
+
+```python
+import hashlib
+
+def save_with_checksum(h5_file, data):
+    """Save data and verify it was written correctly"""
+    with h5py.File(h5_file, 'w') as f:
+        f.create_dataset('data', data=data)
+        # Calculate and store checksum
+        f.attrs['checksum'] = hashlib.md5(data.tobytes()).hexdigest()
+    
+    # Verify immediately
+    with h5py.File(h5_file, 'r') as f:
+        stored_checksum = f.attrs['checksum']
+        actual_checksum = hashlib.md5(f['data'][:].tobytes()).hexdigest()
+        assert stored_checksum == actual_checksum, "Checksum mismatch!"
+```
+
+## 3. **Monitor Disk Space**:
+
+```python
+import shutil
+
+def check_disk_space(path, min_gb=5):
+    """Ensure sufficient disk space before writing"""
+    stat = shutil.disk_usage(path)
+    free_gb = stat.free / (1024**3)
+    if free_gb < min_gb:
+        raise RuntimeError(f"Insufficient disk space: {free_gb:.1f}GB < {min_gb}GB")
+```
+
+---
+
+# Recovery Steps
+
+Given your existing backup files, you can:
+
+1. **Identify which seeds failed** by comparing expected vs actual output files
+2. **Re-run only failed seeds** with a resumed job
+3. **Use the validation script** to ensure all new files are valid before merging
+
+Would you like help implementing a **checkpoint/resume system** to recover the missing seeds?

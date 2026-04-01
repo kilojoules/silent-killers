@@ -1,0 +1,253 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted (the "file signature not found" error indicates the file exists but isn't a valid HDF5 file). The script completed 2999/3000 optimizations successfully, but failed when trying to merge the results.
+
+Here's how to modify the script to handle this issue more robustly:
+
+## 1. Add validation before merging:
+
+```python
+def validate_worker_file(filepath):
+    """Check if a worker file is a valid HDF5 file."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            if 'layouts' not in f:
+                return False, "Missing 'layouts' dataset"
+            # Could add more validation here
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    # ... existing code ...
+    
+    # After all workers complete, validate files before merging
+    print("\nValidating worker files...")
+    invalid_files = []
+    for i, worker_file in enumerate(worker_files):
+        is_valid, error_msg = validate_worker_file(worker_file)
+        if not is_valid:
+            invalid_files.append((i, worker_file, error_msg))
+            print(f"ERROR: Worker file {i} ({worker_file}) is invalid: {error_msg}")
+    
+    if invalid_files:
+        print(f"\nFound {len(invalid_files)} invalid worker files:")
+        for i, filepath, error in invalid_files:
+            print(f"  Worker {i}: {filepath} - {error}")
+        
+        # Option 1: Stop the process
+        raise RuntimeError(f"Cannot proceed: {len(invalid_files)} worker files are corrupted")
+        
+        # Option 2: Continue with valid files only (uncomment if preferred)
+        # valid_worker_files = [f for i, f in enumerate(worker_files) 
+        #                       if not any(inv[0] == i for inv in invalid_files)]
+        # worker_files = valid_worker_files
+```
+
+## 2. Add periodic checkpointing in workers:
+
+```python
+def worker_process(worker_id, task_queue, result_queue, args, worker_file):
+    """Modified worker with periodic saves and corruption prevention."""
+    results = []
+    save_interval = 10  # Save every 10 tasks
+    
+    with h5py.File(worker_file, 'w') as h5f:
+        # Create datasets with initial size
+        layout_ds = h5f.create_dataset('layouts', shape=(0, args.num_turbines, 2),
+                                      maxshape=(None, args.num_turbines, 2),
+                                      dtype='float32', chunks=True)
+        # ... create other datasets ...
+        
+        while True:
+            task = task_queue.get()
+            if task is None:
+                break
+                
+            farm_id, type_id, seed = task
+            try:
+                # ... existing optimization code ...
+                results.append(result_data)
+                
+                # Periodic save
+                if len(results) % save_interval == 0:
+                    save_results_to_hdf5(h5f, results[-save_interval:])
+                    h5f.flush()  # Force write to disk
+                    
+            except Exception as e:
+                logging.error(f"Worker {worker_id} failed on task {task}: {e}")
+                result_queue.put(('error', task, str(e)))
+        
+        # Save any remaining results
+        if results:
+            remaining = len(results) % save_interval
+            if remaining > 0:
+                save_results_to_hdf5(h5f, results[-remaining:])
+            h5f.flush()
+```
+
+## 3. Add recovery mechanism for incomplete runs:
+
+```python
+def recover_partial_results(output_file, worker_files, args):
+    """Attempt to recover data from partially completed run."""
+    recovered_data = {
+        'layouts': [],
+        'aeps': [],
+        'farm_ids': [],
+        'type_ids': [],
+        'seeds': []
+    }
+    
+    print("\nAttempting to recover partial results...")
+    
+    for i, worker_file in enumerate(worker_files):
+        if not os.path.exists(worker_file):
+            print(f"Worker file {i} does not exist")
+            continue
+            
+        is_valid, error = validate_worker_file(worker_file)
+        if not is_valid:
+            print(f"Worker file {i} is invalid: {error}")
+            # Try to recover with h5py's recovery mode
+            try:
+                with h5py.File(worker_file, 'r', libver='latest', swmr=True) as h5f:
+                    # Attempt to read whatever we can
+                    for key in recovered_data.keys():
+                        if key in h5f:
+                            data = h5f[key][:]
+                            recovered_data[key].append(data)
+                            print(f"  Recovered {len(data)} entries from {key} in worker {i}")
+            except Exception as e:
+                print(f"  Failed to recover any data from worker {i}: {e}")
+        else:
+            # Valid file - read normally
+            with h5py.File(worker_file, 'r') as h5f:
+                for key in recovered_data.keys():
+                    if key in h5f:
+                        recovered_data[key].append(h5f[key][:])
+    
+    # Combine recovered data
+    total_recovered = 0
+    if recovered_data['layouts']:
+        with h5py.File(output_file + '.recovered', 'w') as h5f:
+            for key, data_list in recovered_data.items():
+                if data_list:
+                    combined = np.concatenate(data_list, axis=0)
+                    h5f.create_dataset(key, data=combined)
+                    if key == 'layouts':
+                        total_recovered = len(combined)
+            
+            # Add metadata
+            h5f.attrs['num_farms'] = args.num_farms
+            h5f.attrs['num_types'] = args.num_types
+            h5f.attrs['num_seeds'] = args.num_seeds
+            h5f.attrs['total_expected'] = args.num_farms * args.num_types * args.num_seeds
+            h5f.attrs['total_recovered'] = total_recovered
+            h5f.attrs['recovery_timestamp'] = datetime.now().isoformat()
+    
+    print(f"\nRecovered {total_recovered} out of {args.num_farms * args.num_types * args.num_seeds} expected results")
+    print(f"Saved to: {output_file}.recovered")
+    
+    return total_recovered
+```
+
+## 4. Add robustness to the main script:
+
+```python
+def main():
+    # ... existing setup code ...
+    
+    try:
+        # Run the optimization
+        run_optimization(args, task_queue, result_queue, worker_files)
+        
+        # Validate before merging
+        print("\nValidating worker files...")
+        all_valid = True
+        for i, worker_file in enumerate(worker_files):
+            is_valid, error = validate_worker_file(worker_file)
+            if not is_valid:
+                print(f"ERROR: Worker {i} file is invalid: {error}")
+                all_valid = False
+        
+        if all_valid:
+            # Merge results normally
+            merge_worker_files(output_file, worker_files, args)
+        else:
+            # Attempt recovery
+            recovered = recover_partial_results(output_file, worker_files, args)
+            if recovered == 0:
+                raise RuntimeError("No data could be recovered")
+                
+    except Exception as e:
+        logging.error(f"Fatal error: {e}")
+        # Always attempt recovery on any error
+        recover_partial_results(output_file, worker_files, args)
+        raise
+    finally:
+        # Cleanup worker files only if merge was successful
+        if os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+            for worker_file in worker_files:
+                if os.path.exists(worker_file):
+                    os.remove(worker_file)
+```
+
+## 5. To recover your current data:
+
+Create a recovery script:
+
+```python
+import h5py
+import numpy as np
+import os
+import glob
+
+def recover_existing_data():
+    # Find all worker files
+    worker_files = glob.glob('worker_*.h5')
+    print(f"Found {len(worker_files)} worker files")
+    
+    all_data = {
+        'layouts': [],
+        'aeps': [],
+        'farm_ids': [],
+        'type_ids': [],
+        'seeds': []
+    }
+    
+    for worker_file in worker_files:
+        print(f"\nProcessing {worker_file}...")
+        try:
+            with h5py.File(worker_file, 'r') as h5f:
+                for key in all_data.keys():
+                    if key in h5f:
+                        data = h5f[key][:]
+                        all_data[key].append(data)
+                        print(f"  Read {len(data)} {key}")
+        except Exception as e:
+            print(f"  ERROR: {e}")
+            # Try alternative reading methods
+            try:
+                # Force read with swmr mode
+                with h5py.File(worker_file, 'r', swmr=True) as h5f:
+                    print("  Trying SWMR mode...")
+                    # Read what we can
+            except:
+                print("  File is completely unreadable")
+    
+    # Save recovered data
+    if any(all_data.values()):
+        with h5py.File('recovered_farm_layouts.h5', 'w') as h5f:
+            for key, data_list in all_data.items():
+                if data_list:
+                    combined = np.concatenate(data_list, axis=0)
+                    h5f.create_dataset(key, data=combined)
+                    print(f"\nSaved {len(combined)} {key}")
+    
+    return all_data
+
+if __name__ == "__main__":
+    recover_existing_data()
+```
+
+This should help you recover the 2999 successful optimizations and prevent future failures from losing all data.

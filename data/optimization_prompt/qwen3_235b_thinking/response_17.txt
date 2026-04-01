@@ -1,0 +1,158 @@
+Based on the traceback and logs, here's a precise diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: One worker process failed to properly write its HDF5 file (likely due to a crash/interruption during write), resulting in a **corrupted or incomplete HDF5 file**.
+   - Error `OSError: Unable to synchronously open file (file signature not found)` occurs when h5py tries to read a file that:
+     - Exists but is empty
+     - Was truncated during write (e.g., worker process killed mid-write)
+     - Has invalid HDF5 structure (missing header/signature)
+
+2. **Root Cause**: 
+   - The main process assumes all worker files are valid after the multiprocessing step completes
+   - No validation occurs when collecting results → corrupt file is only detected when `h5py.File()` is called
+   - The "Completed 2999/3000" log is **misleading** – it counts *existing files*, not *valid files*
+
+3. **Why It's Dangerous**:
+   - Corrupted files slip through the initial file-existence check
+   - Process crashes with unhandled exception during final aggregation
+   - No indication of *which* file is corrupt (wastes debugging time)
+
+---
+
+### Solution: Modify Main Script for Reliable Validation
+Add **explicit HDF5 validation** before processing each worker file. This ensures:
+1. Immediate detection of invalid files
+2. Clean exit with actionable error message
+3. Accurate success counting (only counts *valid* files)
+
+#### Step-by-Step Code Changes
+**Locate the result aggregation loop** (around line 448 in your traceback). Replace:
+
+```python
+# Original problematic code (vulnerable to corrupt files)
+with h5py.File(worker_file, 'r') as h5_in:
+    # ... processing ...
+```
+
+**With this robust validation:**
+
+```python
+import os
+import sys
+import h5py
+from pathlib import Path
+
+# ... [inside your main result-processing loop] ...
+
+worker_file = Path(worker_file)  # Ensure pathlib.Path for safety
+
+# 1. Verify file exists and has content
+if not worker_file.exists():
+    logger.error(f"Worker file missing: {worker_file}")
+    sys.exit(1)
+if worker_file.stat().st_size == 0:
+    logger.error(f"Worker file is empty: {worker_file}")
+    sys.exit(1)
+
+# 2. CRITICAL: Validate HDF5 structure BEFORE processing
+try:
+    with h5py.File(worker_file, 'r') as f:
+        # Minimal validation: Check for expected root attributes/datasets
+        # ADJUST THESE BASED ON YOUR ACTUAL HDF5 STRUCTURE:
+        assert 'optimization_metadata' in f.attrs, "Missing metadata"
+        assert 'layouts' in f, "Missing 'layouts' dataset"
+        # Add more checks if needed (e.g., dataset shapes)
+except (OSError, IOError, ValueError, AssertionError) as e:
+    logger.critical(f"INVALID WORKER FILE: {worker_file}")
+    logger.critical(f"Reason: {type(e).__name__} - {str(e)}")
+    logger.critical("Stopping process to prevent data corruption.")
+    sys.exit(1)
+
+# 3. ONLY NOW process the VALID file
+with h5py.File(worker_file, 'r') as h5_in:
+    # ... your original processing code ...
+    completed_count += 1  # Only increment AFTER validation
+
+# LATER: Report accurate success count
+logger.info(f"Completed {completed_count}/{total_tasks} optimizations successfully")
+```
+
+#### Key Improvements
+1. **Pre-Open Checks**:
+   - File existence + non-zero size check (catches empty/truncated files)
+   - Uses `pathlib` for cross-platform safety
+
+2. **HDF5-Specific Validation**:
+   - Explicitly checks for **required HDF5 structures** (customize the `assert` lines for your schema)
+   - Catches *all* HDF5-related errors (`OSError`, `IOError`, `ValueError`)
+   - Fails **before** attempting full processing
+
+3. **Actionable Errors**:
+   - Logs exact filename and error type
+   - Clear message: `"INVALID WORKER FILE: ..."`
+   - Clean exit (`sys.exit(1)`) without traceback
+
+4. **Accurate Counting**:
+   - `completed_count` only increments **after successful validation**
+   - Eliminates misleading "2999/3000" messages
+
+---
+
+### Critical Recommendations for Worker Processes
+While the main script fix catches errors, **prevent corruption at the source**:
+
+#### In Worker Code (add this!)
+```python
+import tempfile
+import shutil
+
+def save_worker_result(output_path, data):
+    # 1. Write to TEMP file first
+    temp_path = output_path.with_suffix('.tmp')
+    
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # ... write all data ...
+        
+        # 2. ONLY rename when COMPLETE
+        temp_path.rename(output_path)  # Atomic on most filesystems
+        
+    except Exception as e:
+        # Cleanup partial writes
+        if temp_path.exists():
+            temp_path.unlink()
+        raise  # Propagate error to main process
+```
+
+#### Why This Prevents the Issue
+| Approach          | Risk of Corruption | Recovery |
+|-------------------|--------------------|----------|
+| Direct write      | High (crash → corrupt file) | Impossible |
+| **Temp file + rename** | Zero (atomic operation) | Worker can retry |
+
+---
+
+### Why This Works
+1. **Main process** now:
+   - Detects corrupt files **before** processing
+   - Reports *which file* is invalid
+   - Exits cleanly without crashing
+   
+2. **Workers**:
+   - Never leave partial files (atomic rename)
+   - Main process sees either:
+     - Complete valid file, OR
+     - No file (which main process can handle as "worker failed")
+
+> 💡 **Pro Tip**: Add this to your CI/CD pipeline to catch HDF5 schema issues early:
+> ```bash
+> h5ls -r corrupt_file.h5  # Will fail immediately if invalid
+> ```
+
+### Recovery Steps for Current Run
+1. Identify the corrupt file from logs (look for last processed file before crash)
+2. Delete the corrupt `.h5` file
+3. Rerun **only the failed task** (use your seed/farm/type parameters)
+4. Aggregate results manually if needed
+
+This solution guarantees you'll **never see this error again** – either the file is valid, or the process stops with a clear error showing exactly which file to fix.

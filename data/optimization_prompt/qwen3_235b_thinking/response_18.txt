@@ -1,0 +1,130 @@
+Based on the traceback and logs, here's the diagnosis and a robust solution to detect and handle invalid worker files cleanly:
+
+### Diagnosis
+1. **Root Cause**: 
+   - One worker file (`worker_file`) is corrupted or incomplete (likely due to a worker process crash during write)
+   - The error `OSError: Unable to synchronously open file (file signature not found)` occurs because:
+     - HDF5 files require an 8-byte signature at the start
+     - The corrupted file is either empty, truncated, or not a valid HDF5 file
+   - This happens during the **aggregation phase** (after all 3000 jobs complete), when the main process tries to read worker files
+
+2. **Why It's Not Detected Earlier**:
+   - Worker processes likely exited successfully (`INFO:mp_main:Successfully optimized...` logs), but:
+     - The file write operation may have failed *after* the worker reported success
+     - No validation was performed on worker files before aggregation
+   - The main process attempts to read all files without validation, causing a hard crash
+
+3. **Critical Insight**:
+   - The log `Completed 2999/3000 optimizations successfully` is misleading:
+     - 3000 jobs *completed execution*, but 1 produced invalid output
+     - Success should be defined by **valid file creation**, not just process exit
+
+---
+
+### Solution: Modify Aggregation Phase
+Add robust file validation **before** attempting HDF5 operations. Replace the aggregation loop with this pattern:
+
+```python
+import h5py
+import os
+import sys
+import logging
+
+# ... [existing code] ...
+
+def is_valid_hdf5(file_path: str) -> bool:
+    """Check if file is a valid non-empty HDF5 file"""
+    if not os.path.exists(file_path):
+        return False
+    if os.path.getsize(file_path) < 512:  # HDF5 signature is 8 bytes, but allow minimal header
+        return False
+    try:
+        with h5py.File(file_path, 'r') as f:
+            # Check for basic HDF5 structure
+            return hasattr(f, 'attrs')
+    except (OSError, IOError):
+        return False
+
+def main():
+    # ... [existing multiprocessing code] ...
+    
+    # AGGREGATION PHASE - MODIFIED SECTION
+    worker_files = [...]  # Your list of worker files
+    
+    # First: Validate ALL worker files BEFORE aggregation
+    invalid_files = []
+    for f in worker_files:
+        if not is_valid_hdf5(f):
+            invalid_files.append(f)
+    
+    # Handle invalid files immediately
+    if invalid_files:
+        logging.error(f"CRITICAL: {len(invalid_files)} worker files are invalid/corrupted:")
+        for f in invalid_files[:5]:  # Show first 5 to avoid log spam
+            logging.error(f"  - {f}")
+        if len(invalid_files) > 5:
+            logging.error(f"  ... and {len(invalid_files)-5} more")
+        
+        # Cleanly stop the entire process
+        logging.error("Aborting aggregation - invalid worker files detected")
+        sys.exit(1)  # Clean exit with error code
+    
+    # Proceed ONLY if all files are valid
+    for worker_file in worker_files:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... [aggregation logic] ...
+```
+
+### Key Improvements
+1. **Pre-Aggregation Validation**:
+   - Checks **before** any HDF5 operations:
+     - File exists and has non-zero size (min 512 bytes for safety)
+     - Actual HDF5 signature validation via `h5py.File` in a try/except
+   - Catches corrupted files *before* they crash the process
+
+2. **Clean Failure Handling**:
+   - Lists all invalid files (with samples to avoid log flooding)
+   - Exits with `sys.exit(1)` instead of crashing with traceback
+   - Clear error message: "Aborting aggregation - invalid worker files detected"
+
+3. **Reliable Detection**:
+   - Handles all failure modes:
+     - Empty files (0 bytes)
+     - Truncated files (partial writes)
+     - Non-HDF5 files (accidental overwrites)
+     - Permission issues (caught in `is_valid_hdf5`)
+
+4. **Recovery Guidance**:
+   - The logged invalid filenames let you:
+     ```bash
+     # Example recovery for seed=42
+     rm corrupted_worker_seed42.h5
+     python precompute_farm_layouts.py --seeds 42
+     ```
+   - Ensures you only re-run failed seeds
+
+---
+
+### Why This Works
+| Scenario | Old Behavior | New Behavior |
+|----------|--------------|--------------|
+| Valid worker file | ✅ Success | ✅ Success |
+| Corrupted HDF5 file | ❌ Hard crash (traceback) | ✅ Clean abort + file list |
+| Missing worker file | ❌ Hard crash | ✅ Clean abort + file list |
+| Permission error | ❌ Hard crash | ✅ Clean abort + file list |
+| 1/3000 files invalid | ❌ Wastes 9+ hours of compute | ✅ Stops immediately after jobs finish |
+
+### Critical Notes
+1. **Placement Matters**: This must run **before** any aggregation logic (not inside the aggregation loop)
+2. **Do NOT skip invalid files**: The requirement specifies "stops the process cleanly if *any* worker file is invalid"
+3. **Worker-side fixes** (recommended but separate):
+   ```python
+   # In worker process - write to temp file first
+   temp_file = f"{worker_file}.tmp"
+   with h5py.File(temp_file, 'w') as f:
+       # ... write data ...
+   os.replace(temp_file, worker_file)  # Atomic rename on POSIX
+   ```
+   This prevents partial writes from ever becoming "valid" files
+
+This solution ensures you'll **never see the `file signature not found` error again** – instead getting actionable logs about *which* files failed, while preserving 99.9% of your compute effort.

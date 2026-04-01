@@ -1,0 +1,206 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted or incomplete. The error "file signature not found" typically means the file doesn't have a valid HDF5 header. This likely happened because a worker process was interrupted while writing to its file.
+
+Here's how to modify the script to handle this more robustly:
+
+## 1. Add validation before joining files:
+
+```python
+def validate_hdf5_file(filepath):
+    """Check if an HDF5 file is valid and can be opened."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            if 'layouts' not in f:
+                return False, "Missing 'layouts' dataset"
+            # Optionally check dataset shape/attributes
+            layouts_shape = f['layouts'].shape
+            if len(layouts_shape) != 4:
+                return False, f"Invalid layouts shape: {layouts_shape}"
+        return True, "Valid"
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    # ... existing code ...
+    
+    # After multiprocessing completes, validate all worker files
+    print("\nValidating worker files...")
+    valid_files = []
+    invalid_files = []
+    
+    for i in range(args.num_workers):
+        worker_file = f'{args.output_dir}/worker_{i}_temp.h5'
+        if os.path.exists(worker_file):
+            is_valid, reason = validate_hdf5_file(worker_file)
+            if is_valid:
+                valid_files.append(worker_file)
+            else:
+                invalid_files.append((worker_file, reason))
+                logging.error(f"Invalid file {worker_file}: {reason}")
+        else:
+            logging.warning(f"Missing worker file: {worker_file}")
+    
+    if invalid_files:
+        logging.error(f"Found {len(invalid_files)} invalid files:")
+        for file, reason in invalid_files:
+            logging.error(f"  {file}: {reason}")
+        
+        if not args.continue_on_error:
+            raise RuntimeError(f"Cannot continue with {len(invalid_files)} invalid files")
+    
+    # Join only valid files
+    logging.info(f"Joining {len(valid_files)} valid worker files...")
+    # ... rest of joining code using valid_files ...
+```
+
+## 2. Add periodic checkpointing within workers:
+
+```python
+def optimize_layouts_worker(args):
+    worker_id, tasks, output_dir, config = args
+    
+    # Create checkpoint file for this worker
+    checkpoint_file = f'{output_dir}/worker_{worker_id}_checkpoint.json'
+    completed_tasks = set()
+    
+    # Load existing checkpoint if it exists
+    if os.path.exists(checkpoint_file):
+        with open(checkpoint_file, 'r') as f:
+            checkpoint_data = json.load(f)
+            completed_tasks = set(tuple(task) for task in checkpoint_data['completed'])
+    
+    # Filter out already completed tasks
+    remaining_tasks = [task for task in tasks if tuple(task) not in completed_tasks]
+    
+    # ... existing worker code ...
+    
+    # After each successful optimization:
+    completed_tasks.add(tuple(task))
+    
+    # Save checkpoint periodically (e.g., every 10 tasks)
+    if len(completed_tasks) % 10 == 0:
+        with open(checkpoint_file, 'w') as f:
+            json.dump({'completed': list(completed_tasks)}, f)
+```
+
+## 3. Add recovery mechanism for partial data:
+
+```python
+def recover_partial_data(output_dir, num_workers):
+    """Attempt to recover data from partial/corrupted files."""
+    recovered_data = {}
+    
+    for i in range(num_workers):
+        worker_file = f'{output_dir}/worker_{i}_temp.h5'
+        if os.path.exists(worker_file):
+            try:
+                # Try to open with error suppression
+                with h5py.File(worker_file, 'r', libver='latest', swmr=True) as f:
+                    # Attempt to read whatever data is available
+                    if 'layouts' in f:
+                        layouts = f['layouts'][:]
+                        attrs = dict(f.attrs)
+                        recovered_data[i] = {
+                            'layouts': layouts,
+                            'attrs': attrs,
+                            'shape': layouts.shape
+                        }
+                        logging.info(f"Recovered {layouts.shape[0]} layouts from worker {i}")
+            except Exception as e:
+                logging.warning(f"Could not recover data from worker {i}: {e}")
+                
+                # Try alternative recovery using h5py's low-level API
+                try:
+                    import h5py.h5f
+                    # Attempt to open with more lenient settings
+                    fid = h5py.h5f.open(worker_file.encode(), 
+                                       h5py.h5f.ACC_RDONLY, 
+                                       fapl=h5py.h5p.create(h5py.h5p.FILE_ACCESS))
+                    # ... low-level recovery code ...
+                except:
+                    pass
+    
+    return recovered_data
+```
+
+## 4. Add signal handling for graceful shutdown:
+
+```python
+import signal
+import sys
+
+# Global flag for shutdown
+shutdown_requested = False
+
+def signal_handler(sig, frame):
+    global shutdown_requested
+    logging.info(f"Received signal {sig}, requesting graceful shutdown...")
+    shutdown_requested = True
+
+# In main():
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
+
+# In worker processes, check shutdown flag:
+def optimize_layouts_worker(args):
+    # ... existing code ...
+    
+    for task in tasks:
+        if shutdown_requested:
+            logging.info(f"Worker {worker_id} shutting down gracefully")
+            break
+        
+        # ... optimization code ...
+```
+
+## 5. Add command-line option for recovery mode:
+
+```python
+parser.add_argument('--recover', action='store_true',
+                    help='Attempt to recover from previous incomplete run')
+parser.add_argument('--continue-on-error', action='store_true',
+                    help='Continue joining even if some files are invalid')
+
+def main():
+    if args.recover:
+        # Look for existing worker files and checkpoints
+        existing_files = glob.glob(f'{args.output_dir}/worker_*_temp.h5')
+        if existing_files:
+            logging.info(f"Found {len(existing_files)} existing worker files")
+            
+            # Validate and recover what we can
+            recovered_data = recover_partial_data(args.output_dir, args.num_workers)
+            
+            # Determine which tasks still need to be completed
+            # ... recovery logic ...
+```
+
+## To recover your current data:
+
+```bash
+# First, check which files are valid
+for f in worker_*_temp.h5; do
+    echo -n "$f: "
+    h5dump -H $f > /dev/null 2>&1 && echo "OK" || echo "CORRUPTED"
+done
+
+# Try to manually join the valid files
+python -c "
+import h5py
+import glob
+import numpy as np
+
+valid_files = []
+for f in glob.glob('worker_*_temp.h5'):
+    try:
+        with h5py.File(f, 'r') as hf:
+            print(f'{f}: {hf[\"layouts\"].shape[0]} layouts')
+            valid_files.append(f)
+    except:
+        print(f'{f}: CORRUPTED')
+
+print(f'\\nTotal valid files: {len(valid_files)}')
+"
+```
+
+This approach will make the script much more resilient to failures and allow you to recover partial results when issues occur.

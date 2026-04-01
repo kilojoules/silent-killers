@@ -1,0 +1,96 @@
+### Diagnosis: The "File Signature Not Found" Error
+
+The error `OSError: Unable to synchronously open file (file signature not found)` occurs because `h5py` attempted to open a file that was either **empty (0 bytes)** or **corrupted** such that the mandatory HDF5 header (the "signature") was missing.
+
+**Why did this happen?**
+1.  **Partial Write/Crash:** One of your worker processes likely crashed or was killed (e.g., by an Out-of-Memory killer or a cluster time limit) while it was creating its specific `worker_file`. It created the file on disk, but never wrote the HDF5 structure to it.
+2.  **Filesystem Latency:** On high-performance computing (HPC) clusters, there is sometimes a delay between a file being "closed" by a worker node and the "file signature" being visible to the head node.
+3.  **The "2999/3000" Clue:** Your log shows `Completed 2999/3000`. This confirms exactly one worker failed to finish its job correctly, leaving behind a "poison pill" file that crashed your aggregation script.
+
+---
+
+### How to modify the script for reliability
+
+To prevent one bad file from killing a 9-hour run, you should implement **validation** and **graceful skipping**.
+
+#### 1. Add a Validity Check
+Before opening a file with `h5py.File()`, use the built-in `h5py.is_hdf5()` method. This checks for the signature without attempting to lock the file.
+
+#### 2. Wrap the Aggregation in a Try-Except Block
+Don't let one corrupted file stop the merging of the other 2999 successful results.
+
+#### 3. Modified Code Snippet
+Locate your `main()` function where the joining happens (around line 448 in your script) and modify it like this:
+
+```python
+import h5py
+import os
+import logging
+
+# ... inside main() ...
+
+successful_count = 0
+failed_files = []
+
+for worker_file in worker_files:
+    # 1. Check if file exists and is not empty
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file missing or empty: {worker_file}")
+        failed_files.append(worker_file)
+        continue
+
+    # 2. Check if it's a valid HDF5 file
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"Invalid HDF5 signature in file: {worker_file}")
+        failed_files.append(worker_file)
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... your existing logic to copy data to the master file ...
+            # e.g., master_h5.copy(h5_in['data'], 'seed_x')
+            successful_count += 1
+    except Exception as e:
+        logging.error(f"Unexpected error reading {worker_file}: {e}")
+        failed_files.append(worker_file)
+
+# Summary report
+print(f"Aggregation complete. Success: {successful_count}, Failed: {len(failed_files)}")
+if failed_files:
+    print("The following files were skipped due to corruption:")
+    for f in failed_files:
+        print(f" - {f}")
+    # Optional: Exit with error code if you want the pipeline to signal failure
+    # sys.exit(1) 
+```
+
+---
+
+### How to recover the missing data now?
+
+Since you have the worker files, you don't need to re-run all 3000 tasks. 
+
+1.  **Identify the culprit:** Run this short snippet in your terminal to find the broken file:
+    ```python
+    import h5py
+    import glob
+    for f in glob.glob("path/to/worker_files/*.h5"):
+        if not h5py.is_hdf5(f):
+            print(f"CORRUPT: {f}")
+    ```
+2.  **Delete the corrupt file.**
+3.  **Check your logs:** The filename usually contains the `seed` and `type` (e.g., `worker_farm9_type5_seed50.h5`). 
+4.  **Re-run only that specific task:** Manually run the script for just that one missing combination.
+5.  **Re-run the Join:** Once that one file is fixed, run your script again. With the `try/except` logic above, it will now successfully skip any bad files and give you a master file containing 2999/3000 of the data.
+
+### Best Practice for the Future: "Atomic" Writes
+To prevent this in the future, have your workers write to a temporary filename and rename it only when finished:
+```python
+# Inside the worker process:
+temp_name = f"{final_name}.tmp"
+with h5py.File(temp_name, 'w') as f:
+    # ... do work ...
+# Only rename when the file is closed and flushed
+os.rename(temp_name, final_name) 
+```
+This ensures that if a worker crashes, the `final_name` file **never exists**, and your main script will simply see it as "missing" rather than "corrupt."

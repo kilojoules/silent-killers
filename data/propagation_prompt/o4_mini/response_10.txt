@@ -1,0 +1,169 @@
+Below is an end‐to‐end Python script that
+
+1. defines a small set of inflow parameters with realistic measurement uncertainty  
+2. uses SALib’s Saltelli sampler to generate Sobol‐design samples  
+3. runs PyWake on each sample (in parallel)  
+4. computes the first‐order Sobol index S₁ at every (x,y) point in the flow field  
+5. loops over any “time” dimension (if your flow‐model returns one) and saves a map of S₁( x,y ) for each time step  
+
+You will need to install  
+  • pywake  
+  • SALib  
+  • numpy, matplotlib  
+
+Adjust paths, model choices, turbine/layout definitions, and parameter bounds to your application.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from SALib.sample import saltelli
+from SALib.analyze import sobol
+import multiprocessing as mp
+
+# --- PyWake imports ---
+from py_wake import WindFarmModel
+from py_wake.site import UniformSite
+from py_wake.wind_turbines import IEA37_WindTurbines
+from py_wake.wind_farm_models import All2One  # simple example model
+from py_wake.flow_map import XYGrid
+
+# =============================================================================
+# 1) Define the Sobol problem (uncertain inflow parameters and their ranges)
+# =============================================================================
+problem = {
+    'num_vars': 4,
+    'names': ['U_inf', 'TI_inf', 'WD_inf', 'yaw_error'],
+    'bounds': [
+        [6.0, 14.0],    # free‐stream wind speed [m/s]
+        [0.05, 0.20],   # turbulence intensity [–]
+        [270.0, 360.0], # wind direction [deg]
+        [-5.0, 5.0]     # turbine yaw error [deg]
+    ]
+}
+
+# Number of base samples (Saltelli uses N*(2D+2) evaluations internally)
+N = 256
+
+# =============================================================================
+# 2) Generate Saltelli samples
+# =============================================================================
+param_values = saltelli.sample(problem, N, calc_second_order=False)
+n_samps = param_values.shape[0]
+print(f"Total model evaluations: {n_samps}")
+
+# =============================================================================
+# 3) Set up your PyWake model
+# =============================================================================
+# Example: a uniform site, single turbine type in a 1×1 park
+site = UniformSite(p_wd_bins=1, p_ws_bins=1)
+turbines = IEA37_WindTurbines()
+wf_model = All2One(site=site, wind_turbines=turbines)
+
+# Define the grid where you want to evaluate WS_eff
+# e.g. a 50×50 grid covering x=[0,1000], y=[-500,500]
+xx = np.linspace(0, 1000, 50)
+yy = np.linspace(-500, 500, 50)
+flow_grid = XYGrid(x=xx, y=yy)
+
+# =============================================================================
+# 4) Helper to run one sample through PyWake
+# =============================================================================
+def run_single_sample(sample):
+    U_inf, TI_inf, WD_inf, yaw_error = sample
+    # run the wake model
+    # Note: the model returns a FlowResult; we ask for WS_eff on our XYGrid
+    fc = wf_model(
+        ws=[U_inf],
+        wd=[WD_inf],
+        ti=TI_inf,
+        yaw=[yaw_error]
+    )
+    ff = fc.flow_field(X=flow_grid.x, Y=flow_grid.y)
+    # WS_eff has dims: flow_case, time (maybe), y, x
+    # we'll squeeze out the flow_case dim since it's always 0
+    ws_arr = ff.WS_eff.squeeze()  
+    return ws_arr  # shape could be (time, ny, nx) or (ny, nx)
+
+# =============================================================================
+# 5) Run all samples in parallel and collect results
+# =============================================================================
+pool = mp.Pool(mp.cpu_count())
+results = pool.map(run_single_sample, param_values)
+pool.close()
+pool.join()
+
+# Convert list to array of shape (n_samps, ... grid dims ...)
+results = np.array(results)
+# Now results.shape == (n_samps, ny, nx)  OR (n_samps, n_time, ny, nx)
+
+# =============================================================================
+# 6) Compute Sobol S1 index at each grid point (and time if present)
+# =============================================================================
+ndim = problem['num_vars']
+names = problem['names']
+
+# Decide if there's a time dimension
+if results.ndim == 4:
+    # shape = (n_samps, n_time, ny, nx)
+    n_time = results.shape[1]
+    ny, nx = results.shape[2], results.shape[3]
+    S1_map = np.zeros((n_time, ny, nx))
+    # loop over time slices
+    for t in range(n_time):
+        print(f"> Computing Sobol at time step {t}")
+        # for each grid cell we need a 1D vector of length n_samps
+        for iy in range(ny):
+            for ix in range(nx):
+                y = results[:, t, iy, ix]
+                Si = sobol.analyze(problem, y, calc_second_order=False, print_to_console=False)
+                S1_map[t, iy, ix] = Si['S1'][0]  # pick first parameter or store full array
+else:
+    # shape = (n_samps, ny, nx)
+    n_time = 1
+    ny, nx = results.shape[1], results.shape[2]
+    S1_map = np.zeros((1, ny, nx))
+    print("Computing Sobol for steady flow field")
+    for iy in range(ny):
+        for ix in range(nx):
+            y = results[:, iy, ix]
+            Si = sobol.analyze(problem, y, calc_second_order=False, print_to_console=False)
+            # store S1 for the first uncertain variable (U_inf).
+            # If you want all four you could make S1_map shape (n_time,4,ny,nx).
+            S1_map[0, iy, ix] = Si['S1'][0]
+
+# =============================================================================
+# 7) Plot and save the S1 sensitivity maps
+# =============================================================================
+for t in range(n_time):
+    fig, ax = plt.subplots(figsize=(6,5))
+    im = ax.pcolormesh(
+        xx, yy, S1_map[t], cmap='viridis', shading='auto', vmin=0, vmax=1
+    )
+    ax.set_aspect('equal', 'box')
+    ax.set_xlabel('x [m]')
+    ax.set_ylabel('y [m]')
+    ax.set_title(f'Sobol S1 of WS_eff to {names[0]} at time {t}')
+    cb = fig.colorbar(im, ax=ax)
+    cb.set_label('S1')
+    plt.tight_layout()
+    fig.savefig(f'S1_map_time_{t:02d}.png', dpi=200)
+    plt.close(fig)
+
+print("Done. Saved S1 maps for each time slice.")
+```
+
+How it works in brief:
+
+1. We declare 4 uncertain inflow parameters (`U_inf, TI_inf, WD_inf, yaw_error`) with plausible bounds.  
+2. We draw a Sobol‐design (`saltelli.sample`).  
+3. Each sample is run through PyWake’s `All2One` model on a uniform XY‐grid.  
+4. We collect `WS_eff` at each `(x,y)` location (and time, if the model returns a time‐series).  
+5. We call `sobol.analyze` on the ensemble at each grid cell, retaining the first‐order index S₁ for the first parameter (`U_inf`).  
+6. We loop over “time” slices (or just once if steady) and plot the S₁ map.  
+
+You can easily extend this to:
+ • save second‐order indices (set `calc_second_order=True`),  
+ • keep all indices (increase the size of `S1_map`),  
+ • use your actual farm layout & wake model,  
+ • refine the grid,  
+ • or plot other variables (TI, direction, etc.).

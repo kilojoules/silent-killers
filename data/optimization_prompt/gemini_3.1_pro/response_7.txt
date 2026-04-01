@@ -1,0 +1,129 @@
+### Diagnosis of the Issue
+
+**What happened:**
+The error `OSError: Unable to synchronously open file (file signature not found)` is `h5py`'s way of saying: *"I found the file you asked for, but it is not a valid HDF5 file."* 
+
+This almost always means the file is **empty (0 bytes)** or severely corrupted. 
+
+**Why it happened:**
+1. **A worker crashed:** Notice the log line: `INFO:main:Completed 2999/3000 optimizations successfully`. Exactly **one** of your 3000 tasks failed. 
+2. **File creation without data:** The failing worker likely created the `.h5` file on the disk but encountered an error (likely related to those weird 16 lines of `130 possible points...` output) before it could write the HDF5 headers and data, leaving behind an empty shell file.
+3. **Blind aggregation:** Your main script moved on to the "joining" phase. It looped through the list of expected worker files and tried to open them all. When it hit the 0-byte file from the failed worker, `h5py` threw a fatal exception, crashing the entire 9-hour script before it could save the aggregated data.
+
+---
+
+### Part 1: How to Recover Your Missing Data (Right Now)
+
+Since you have the worker files, **your 9 hours of compute are not lost!** 2,999 of those files are likely perfectly valid. You can write a quick standalone script to join the surviving files and identify the exact file that failed.
+
+Create a temporary script (e.g., `recover_data.py`) using your existing joining logic, but wrap it in validation checks:
+
+```python
+import h5py
+import glob
+import os
+
+# Adapt this path to where your worker files are stored
+worker_files = glob.glob("/path/to/worker_files/*.h5")
+output_file = "recovered_aggregated_layouts.h5"
+
+valid_files = []
+corrupted_files = []
+
+# 1. Separate good files from bad files
+for f in worker_files:
+    if h5py.is_hdf5(f):
+        valid_files.append(f)
+    else:
+        corrupted_files.append(f)
+
+print(f"Found {len(valid_files)} valid files.")
+print(f"Found {len(corrupted_files)} corrupted files: {corrupted_files}")
+
+# 2. Run your joining logic ONLY on valid files
+with h5py.File(output_file, 'w') as h5_out:
+    for worker_file in valid_files:
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ---> PASTE YOUR EXISTING JOINING LOGIC HERE <---
+                # e.g., copying datasets from h5_in to h5_out
+                pass 
+        except Exception as e:
+            print(f"Unexpected error reading {worker_file}: {e}")
+
+print("Recovery complete!")
+```
+Run this to salvage your data. It will also print the name of the corrupted file, which will tell you exactly which Farm/Type/Seed failed so you can rerun just that one.
+
+---
+
+### Part 2: Modifying Your Main Script for the Future
+
+If you are scaling up to 50 seeds, failures *will* happen. In High-Performance Computing (HPC), **you should never let one failed worker crash the aggregation of thousands of successful workers.** 
+
+Instead of stopping the process, it is highly recommended to **skip the bad files, log an error, save the 99% good data, and report what needs to be rerun.**
+
+Modify the aggregation block in `precompute_farm_layouts.py` (around line 448). Use `h5py.is_hdf5()` to check files *before* opening them:
+
+#### The Robust Fix (Recommended)
+```python
+import h5py
+import os
+import logging
+
+def main():
+    # ... your existing multiprocessing code ...
+    
+    # Aggregation / Joining phase:
+    failed_to_join = []
+    
+    # Assuming you are writing to a master file
+    with h5py.File(master_output_file, 'w') as h5_out:
+        for worker_file in list_of_worker_files:
+            
+            # 1. Check if file exists
+            if not os.path.exists(worker_file):
+                logging.error(f"Worker file missing: {worker_file}")
+                failed_to_join.append(worker_file)
+                continue
+                
+            # 2. Check if it is a valid HDF5 file
+            if not h5py.is_hdf5(worker_file):
+                logging.error(f"Invalid or corrupted HDF5 file (worker likely crashed): {worker_file}")
+                failed_to_join.append(worker_file)
+                continue
+                
+            # 3. Safely attempt to open and merge
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # ... YOUR EXISTING MERGE LOGIC HERE ...
+                    pass
+            except Exception as e:
+                logging.error(f"Error reading {worker_file} during merge: {e}")
+                failed_to_join.append(worker_file)
+
+    # Final summary
+    if failed_to_join:
+        logging.warning(f"Aggregation complete, but {len(failed_to_join)} files failed to merge.")
+        # Optional: Save a text file with the failed paths so you can easily rerun them later
+        with open("failed_tasks.txt", "w") as f:
+            f.write("\n".join(failed_to_join))
+    else:
+        logging.info("All files aggregated successfully.")
+```
+
+#### If you strictly want to STOP cleanly (as requested)
+If your pipeline absolutely *requires* 100% of the files to be present to continue, do this instead:
+
+```python
+        for worker_file in list_of_worker_files:
+            if not os.path.exists(worker_file) or not h5py.is_hdf5(worker_file):
+                error_msg = f"Fatal: Worker file {worker_file} is missing or invalid. Aborting merge to prevent data corruption."
+                logging.critical(error_msg)
+                raise RuntimeError(error_msg) # Stops the script cleanly with a clear error
+```
+
+### A clue regarding the failure
+Right before your script crashed, the underlying optimization library spit out this text 16 times:
+`130 possible points, 50 wt, 2.6 points pr wt, 80(62%) unused points`
+This looks like a standard `print()` statement from inside whatever wind farm/layout optimization library you are using (it bypassed your standard `INFO` logger). This specific layout configuration likely hit an edge case, got stuck in an infinite loop, or crashed the worker silently. When you find the corrupted file using the recovery script, check its parameters to see why it might have failed!

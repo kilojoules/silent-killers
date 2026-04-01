@@ -1,0 +1,293 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted or incomplete. The error "file signature not found" typically means the file doesn't have a valid HDF5 header. This likely happened because a worker process was interrupted while writing to its file.
+
+Here's a modified version of the script that includes better error handling and recovery mechanisms:
+
+```python
+import os
+import h5py
+import logging
+from pathlib import Path
+import shutil
+import time
+
+def validate_hdf5_file(filepath):
+    """Check if an HDF5 file is valid and can be opened."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            _ = list(f.keys())
+        return True
+    except Exception as e:
+        logging.error(f"Invalid HDF5 file {filepath}: {e}")
+        return False
+
+def safe_merge_results(worker_files, output_file, max_retries=3):
+    """Safely merge worker files with validation and error handling."""
+    valid_files = []
+    invalid_files = []
+    
+    # First, validate all worker files
+    logging.info("Validating worker files...")
+    for worker_file in worker_files:
+        if os.path.exists(worker_file):
+            if validate_hdf5_file(worker_file):
+                valid_files.append(worker_file)
+            else:
+                invalid_files.append(worker_file)
+                logging.error(f"Skipping invalid file: {worker_file}")
+        else:
+            logging.warning(f"Worker file not found: {worker_file}")
+    
+    if invalid_files:
+        logging.warning(f"Found {len(invalid_files)} invalid files out of {len(worker_files)}")
+    
+    if not valid_files:
+        raise RuntimeError("No valid worker files found!")
+    
+    logging.info(f"Merging {len(valid_files)} valid worker files...")
+    
+    # Create a temporary output file first
+    temp_output = output_file + '.tmp'
+    
+    try:
+        with h5py.File(temp_output, 'w') as h5_out:
+            completed_tasks = set()
+            
+            for worker_file in valid_files:
+                retry_count = 0
+                while retry_count < max_retries:
+                    try:
+                        with h5py.File(worker_file, 'r') as h5_in:
+                            for key in h5_in.keys():
+                                if key not in completed_tasks:
+                                    # Copy the group/dataset
+                                    h5_in.copy(key, h5_out)
+                                    completed_tasks.add(key)
+                        break  # Successfully processed this file
+                    except Exception as e:
+                        retry_count += 1
+                        if retry_count >= max_retries:
+                            logging.error(f"Failed to process {worker_file} after {max_retries} attempts: {e}")
+                        else:
+                            logging.warning(f"Retry {retry_count}/{max_retries} for {worker_file}")
+                            time.sleep(1)  # Brief pause before retry
+        
+        # If we got here, the merge was successful
+        # Move the temporary file to the final location
+        shutil.move(temp_output, output_file)
+        logging.info(f"Successfully merged {len(completed_tasks)} tasks into {output_file}")
+        
+        return len(completed_tasks), invalid_files
+        
+    except Exception as e:
+        # Clean up temporary file if something went wrong
+        if os.path.exists(temp_output):
+            os.remove(temp_output)
+        raise
+
+def recover_partial_results(worker_files, output_file):
+    """Attempt to recover as much data as possible from worker files."""
+    logging.info("Attempting to recover partial results...")
+    
+    recovered_data = {}
+    
+    for worker_file in worker_files:
+        if not os.path.exists(worker_file):
+            continue
+            
+        try:
+            # Try different approaches to read the file
+            # 1. Standard read
+            try:
+                with h5py.File(worker_file, 'r') as f:
+                    for key in f.keys():
+                        if key not in recovered_data:
+                            recovered_data[key] = f[key][...]
+            except:
+                # 2. Try with different drivers
+                for driver in [None, 'core', 'stdio']:
+                    try:
+                        kwargs = {'driver': driver} if driver else {}
+                        with h5py.File(worker_file, 'r', **kwargs) as f:
+                            for key in f.keys():
+                                if key not in recovered_data:
+                                    recovered_data[key] = f[key][...]
+                        break
+                    except:
+                        continue
+        except Exception as e:
+            logging.error(f"Could not recover any data from {worker_file}: {e}")
+    
+    if recovered_data:
+        logging.info(f"Recovered {len(recovered_data)} datasets")
+        # Save recovered data
+        recovery_file = output_file + '.recovered'
+        with h5py.File(recovery_file, 'w') as f:
+            for key, data in recovered_data.items():
+                f.create_dataset(key, data=data)
+        logging.info(f"Saved recovered data to {recovery_file}")
+        return len(recovered_data)
+    
+    return 0
+
+def main():
+    # ... (previous main function code) ...
+    
+    # Modified section for merging results
+    logging.info(f"Completed {completed_count}/{total_tasks} optimizations successfully")
+    
+    # Attempt to merge results with error handling
+    try:
+        merged_count, invalid_files = safe_merge_results(worker_files, output_file)
+        
+        if merged_count < completed_count:
+            logging.warning(f"Only merged {merged_count} out of {completed_count} completed tasks")
+            
+            # Try to recover data from invalid files
+            if invalid_files:
+                recovered = recover_partial_results(invalid_files, output_file)
+                if recovered > 0:
+                    logging.info(f"Recovered {recovered} additional datasets")
+        
+        # Clean up worker files
+        for worker_file in worker_files:
+            try:
+                if os.path.exists(worker_file):
+                    os.remove(worker_file)
+            except Exception as e:
+                logging.error(f"Could not remove {worker_file}: {e}")
+                
+    except Exception as e:
+        logging.error(f"Failed to merge results: {e}")
+        
+        # Attempt recovery
+        recovered = recover_partial_results(worker_files, output_file)
+        if recovered == 0:
+            logging.error("Could not recover any data")
+            raise
+        else:
+            logging.info(f"Recovered {recovered} datasets despite merge failure")
+
+# Additional function to check existing results
+def check_existing_results(output_file):
+    """Check what results already exist in the output file."""
+    if not os.path.exists(output_file):
+        return set()
+    
+    try:
+        with h5py.File(output_file, 'r') as f:
+            return set(f.keys())
+    except:
+        return set()
+
+# Modified worker function to include periodic flushing
+def worker_with_flush(args):
+    """Modified worker that periodically flushes data to disk."""
+    worker_id, tasks, output_file = args
+    
+    try:
+        # Open file in append mode with periodic flushing
+        with h5py.File(output_file, 'a') as h5_file:
+            for i, (farm_id, turbine_type, seed) in enumerate(tasks):
+                try:
+                    # ... (optimization code) ...
+                    
+                    # Periodically flush to disk
+                    if i % 10 == 0:
+                        h5_file.flush()
+                        
+                except Exception as e:
+                    logging.error(f"Worker {worker_id} failed on task {farm_id}, {turbine_type}, {seed}: {e}")
+                    
+            # Final flush
+            h5_file.flush()
+            
+    except Exception as e:
+        logging.error(f"Worker {worker_id} failed: {e}")
+```
+
+To recover your existing data, you can also run this standalone recovery script:
+
+```python
+#!/usr/bin/env python3
+"""Recover partial results from interrupted optimization run."""
+
+import os
+import h5py
+import logging
+from glob import glob
+
+logging.basicConfig(level=logging.INFO)
+
+def recover_all_worker_files(pattern="worker_*.h5"):
+    """Find and recover data from all worker files."""
+    worker_files = glob(pattern)
+    logging.info(f"Found {len(worker_files)} worker files")
+    
+    all_data = {}
+    file_status = {}
+    
+    for worker_file in worker_files:
+        try:
+            with h5py.File(worker_file, 'r') as f:
+                keys = list(f.keys())
+                file_status[worker_file] = f"OK ({len(keys)} datasets)"
+                for key in keys:
+                    if key not in all_data:
+                        all_data[key] = {
+                            'data': f[key][...],
+                            'source': worker_file
+                        }
+        except Exception as e:
+            file_status[worker_file] = f"ERROR: {e}"
+    
+    # Print status report
+    print("\nWorker file status:")
+    for file, status in file_status.items():
+        print(f"  {file}: {status}")
+    
+    print(f"\nTotal datasets recovered: {len(all_data)}")
+    
+    if all_data:
+        # Save recovered data
+        output_file = "recovered_farm_layouts.h5"
+        with h5py.File(output_file, 'w') as f:
+            for key, info in all_data.items():
+                f.create_dataset(key, data=info['data'])
+        
+        print(f"Saved recovered data to {output_file}")
+        
+        # Analyze what's missing
+        expected_farms = 10
+        expected_types = 6
+        expected_seeds = 50
+        
+        recovered_tasks = set()
+        for key in all_data.keys():
+            # Parse the key to extract farm, type, seed
+            # Adjust this based on your actual key format
+            parts = key.split('_')
+            if len(parts) >= 3:
+                recovered_tasks.add((parts[0], parts[1], parts[2]))
+        
+        print(f"\nRecovered {len(recovered_tasks)} out of {expected_farms * expected_types * expected_seeds} expected tasks")
+        
+        return all_data
+    
+    return None
+
+if __name__ == "__main__":
+    recover_all_worker_files()
+```
+
+Key improvements in the modified script:
+
+1. **File validation**: Checks HDF5 files before attempting to merge
+2. **Error isolation**: Continues with valid files even if some are corrupted
+3. **Retry mechanism**: Attempts to read files multiple times
+4. **Temporary file usage**: Creates output in a temporary file first
+5. **Recovery mode**: Attempts to extract data even from partially corrupted files
+6. **Periodic flushing**: Workers flush data to disk regularly to minimize loss
+7. **Detailed logging**: Better tracking of what succeeded and what failed
+
+This should help you recover most of your completed work and prevent similar issues in future runs.

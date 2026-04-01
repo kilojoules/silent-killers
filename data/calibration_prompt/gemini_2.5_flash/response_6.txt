@@ -1,0 +1,257 @@
+This is a great request! Modularizing the WFM instantiation and enhancing the error reporting will definitely improve the clarity, maintainability, and analysis capabilities of your code.
+
+Here's a fully rewritten version incorporating your suggestions:
+
+1.  **Modular WFM Instantiation**: A `create_wfm` function now encapsulates all the logic for instantiating `All2AllIterative` with the correct deficit, turbulence, and blockage models based on `DOWNWIND` and `MODEL` flags and the provided parameters. This function is used both by the `evaluate_rmse` objective function and for the final WFM setup.
+2.  **Centralized Configuration**: Key settings like `DOWNWIND`, `MODEL`, `X_LB`, `X_UB`, `TIs`, and `WSs` are placed at the top for easy modification.
+3.  **Efficient Flow Map Calculation**: The `evaluate_rmse` function now retrieves the `flow_map` for all time steps in a single call, which is more efficient than iterating.
+4.  **Enhanced Error Reporting**:
+    *   After optimization, the script calculates and prints the **Overall RMSE**, **Mean Absolute Error (MAE)**, and **P90 Absolute Error** across all spatial points and time steps.
+    *   Instead of individual flow field plots per time step, it generates two new summary plots:
+        *   **Mean Error Field**: Shows the average `Observed - Predicted` deficit at each spatial point over all time steps. This helps visualize systematic biases.
+        *   **P90 Absolute Error Field**: Shows the 90th percentile of the absolute difference between observed and predicted deficits at each spatial point over all time steps. This highlights regions where errors are frequently large.
+5.  **Cleaned up parameter handling**: The `pbounds` and `defaults` are now directly tied to the `MODEL` and `DOWNWIND` settings, making it clearer which parameters are being optimized for which configuration.
+6.  **Improved Animation Plot**: The animation now correctly tracks the "best RMSE so far" and displays the parameters that achieved that best RMSE. The bar plot is also improved for clarity.
+7.  **File Naming**: Output files are named more descriptively to include the model configuration.
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import xarray as xr
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020
+from py_wake import HorizontalGrid
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from bayes_opt import BayesianOptimization
+from py_wake.deficit_models.utils import ct2a_mom1d
+import os # For creating figs directory
+
+# --- Configuration Section ---
+# Set these flags to control the model and optimization region
+DOWNWIND = True # True for downwind wake, False for upstream blockage
+MODEL = 2       # 1: BlondelSuperGaussianDeficit2020, 2: TurboGaussianDeficit (Downwind)
+                #    For UPSTREAM (DOWNWIND=False), MODEL only influences groundModel for SelfSimilarityDeficit2020
+                #    but the optimized parameters are the same for MODEL 1 and 2.
+
+# Region of Interest (ROI) for flow field data in rotor diameters (D)
+if DOWNWIND:
+    X_LB = 2  # Lower bound for X (e.g., 2D downstream)
+    X_UB = 10 # Upper bound for X (e.g., 10D downstream)
+else: # UPSTREAM / Blockage
+    X_LB = -2 # Lower bound for X (e.g., 2D upstream)
+    X_UB = -1 # Upper bound for X (e.g., 1D upstream)
+
+# Wind conditions for simulation
+TIs = np.arange(0.05, 0.45, 0.05) # Turbulence Intensities
+WSs = np.arange(4, 11)           # Wind Speeds
+
+# Ensure 'figs' directory exists for saving plots
+os.makedirs('figs', exist_ok=True)
+
+# --- Data Loading and Preprocessing ---
+turbine = DTU10MW()
+D = turbine.diameter()
+
+# Load reference flow field data from the provided .nc file
+dat = xr.load_dataset('./DTU10MW.nc')
+# Scale x and y coordinates by turbine diameter
+dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+
+# Select Region of Interest (ROI) for comparison
+roi_x = slice(X_LB * D, X_UB * D)
+roi_y = slice(-2 * D, 2 * D) # Fixed Y-range
+flow_roi = dat.sel(x=roi_x, y=roi_y)
+target_x = flow_roi.x
+target_y = flow_roi.y
+
+# Prepare wind conditions for py_wake simulations
+full_ti = np.array([TIs for _ in range(WSs.size)]).flatten()
+full_ws = np.array([[WSs[ii]] * TIs.size for ii in range(WSs.size)]).flatten()
+assert (full_ws.size == full_ti.size)
+
+site = Hornsrev1Site() # This site is used for WFM instantiation; layout is fixed to [0],[0]
+
+# --- Modular WFM Instantiation Function ---
+def create_wfm(site, turbine, model_config, params):
+    """
+    Instantiates a py_wake Wind Farm Model (WFM) based on configuration and parameters.
+    
+    Args:
+        site (Site): py_wake Site object.
+        turbine (Turbine): py_wake Turbine object.
+        model_config (dict): Dictionary containing 'DOWNWIND' (bool) and 'MODEL' (int) flags.
+        params (dict): Dictionary of parameters for the deficit, turbulence, and blockage models.
+    
+    Returns:
+        All2AllIterative: Configured py_wake Wind Farm Model.
+    """
+    is_downwind = model_config['DOWNWIND']
+    model_num = model_config['MODEL']
+    
+    wake_deficitModel = None
+    blockage_deficitModel = None
+    turbulenceModel_args = {}
+    
+    if is_downwind:
+        if model_num == 1: # Blondel SuperGaussian for Downwind
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            turbulenceModel_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            # Default blockage model for downwind, not optimized in this context
+            blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=Mirror())
+        elif model_num == 2: # TurboGaussian for Downwind
+            wake_deficitModel = TurboGaussianDeficit(A=params['A'], cTI=[params['cti1'], params['cti2']],
+                                                     ctlim=params['ctlim'], ceps=params['ceps'],
+                                                     ct2a=ct2a_mom1d,
+                                                     groundModel=Mirror(),
+                                                     rotorAvgModel=GaussianOverlapAvgModel())
+            wake_deficitModel.WS_key = 'WS_jlk' # Specific setting for TurboGaussianDeficit
+            turbulenceModel_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            # Default blockage model for downwind, not optimized in this context
+            blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=Mirror())
+        else:
+            raise ValueError(f"Invalid MODEL number {model_num} for DOWNWIND configuration.")
+    else: # UPSTREAM / Blockage
+        # For upstream, the primary focus is on blockage, so a default wake model is used.
+        wake_deficitModel = BlondelSuperGaussianDeficit2020() # Default wake model
+        turbulenceModel_args = {} # Turbulence not optimized for upstream in this setup
+        
+        blockage_args = {
+            'ss_alpha': params['ss_alpha'],
+            'ss_beta': params['ss_beta'],
+            'r12p': np.array([params['rp1'], params['rp2']]),
+            'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+        }
+        # The original code's pbounds included 'fg1-fg4' for upstream, but SelfSimilarityDeficit2020
+        # does not take these parameters. They are defined in pbounds but not used in model instantiation.
+        
+        # Assuming groundModel=Mirror() is always desired for blockage model in this context
+        blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=Mirror(), **blockage_args)
+        
+    wfm = All2AllIterative(site, turbine,
+                           wake_deficitModel=wake_deficitModel,
+                           superpositionModel=LinearSum(),
+                           deflectionModel=None, # Not optimized, fixed to None
+                           turbulenceModel=CrespoHernandez(**turbulenceModel_args),
+                           blockage_deficitModel=blockage_deficitModel)
+    return wfm
+
+# --- Pre-calculate Observed Deficits ---
+# This initial WFM is used only to get CT values for interpolation, not for optimization itself.
+# The parameters used here are the defaults for BlondelSuperGaussianDeficit2020 and CrespoHernandez.
+initial_wfm_for_obs = All2AllIterative(site, turbine,
+                                       wake_deficitModel=BlondelSuperGaussianDeficit2020(),
+                                       superpositionModel=LinearSum(), deflectionModel=None,
+                                       turbulenceModel=CrespoHernandez(),
+                                       blockage_deficitModel=SelfSimilarityDeficit2020())
+initial_sim_res = initial_wfm_for_obs([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+obs_values = []
+# Iterate over time to get CT and TI values for interpolation
+for t in range(initial_sim_res.time.size):
+    this_sim_res_t = initial_sim_res.isel(time=t, wt=0) # select first turbine if multiple
+    # Interpolate reference data deficits based on simulated CT and TI
+    observed_deficit = flow_roi.deficits.interp(ct=this_sim_res_t.CT, ti=this_sim_res_t.TI, z=0)
+    obs_values.append(observed_deficit.T) # Transpose to match (y,x) if flow_roi is (x,y)
+all_obs = xr.concat(obs_values, dim='time') # Combine into a single xarray.DataArray
+
+# --- Objective Function for Bayesian Optimization ---
+def evaluate_rmse(**kwargs):
+    """
+    Objective function to be minimized by Bayesian Optimization.
+    Calculates the RMSE between observed and predicted flow field deficits.
+    """
+    model_config = {'DOWNWIND': DOWNWIND, 'MODEL': MODEL}
+    wfm = create_wfm(site, turbine, model_config, kwargs)
+    
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+    
+    # Efficiently get flow map for all time steps
+    # flow_map.WS_eff is the effective wind speed after wake/blockage
+    flow_map = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y))['WS_eff']
+    
+    # Calculate predicted deficit: (WS_freestream - WS_effective) / WS_freestream
+    # sim_res.WS is the freestream wind speed for each time step
+    # flow_map.isel(h=0) selects the height level (assuming h=0 is the measurement height)
+    pred_deficits = (sim_res.WS - flow_map.isel(h=0)) / sim_res.WS
+    
+    # Calculate RMSE, averaged over spatial dimensions first, then over time
+    rmse = float(np.sqrt(((all_obs - pred_deficits) ** 2).mean(['x', 'y'])).mean('time'))
+    
+    if np.isnan(rmse): 
+        return -0.5 # Return a penalized value for NaN RMSE to guide optimization away from invalid regions
+    return -rmse # Bayesian Optimization maximizes, so we return negative RMSE
+
+# --- Parameter Bounds and Defaults for Optimization ---
+pbounds = {}
+defaults = {}
+
+if DOWNWIND:
+    if MODEL == 1: # Blondel SuperGaussian + CrespoHernandez
+        pbounds = {
+            'a_s': (0.001, 0.5), 'b_s': (0.001, 0.01), 'c_s': (0.001, 0.5),
+            'b_f': (-2, 1), 'c_f': (0.1, 5),
+            'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2),
+        }
+        defaults = {
+            'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2, 'b_f': -0.68, 'c_f': 2.41,
+            'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.32
+        }
+    elif MODEL == 2: # TurboGaussian + CrespoHernandez
+        pbounds = {
+            'A': (0.001, .5), 'cti1': (.01, 5), 'cti2': (0.01, 5),
+            'ceps': (0.01, 3), 'ctlim': (0.01, 1),
+            'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2),
+        }
+        defaults = {
+            'A': 0.04, 'cti1': 1.5, 'cti2': 0.8, 'ceps': 0.25, 'ctlim': 0.999,
+            'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.3
+        }
+else: # UPSTREAM / Blockage (SelfSimilarityDeficit2020) - parameters are the same for MODEL 1 and 2
+    pbounds = {
+        'ss_alpha': (0.05, 3), 'ss_beta': (0.05, 3),
+        'rp1': (-2, 2), 'rp2': (-2, 2),
+        'ng1': (-3, 3), 'ng2': (-3, 3), 'ng3': (-3, 3), 'ng4': (-3, 3),
+        # 'fg1-fg4' were in original pbounds but not used by SelfSimilarityDeficit2020. Keeping them here
+        # for consistency with original script's parameter space, though they are ignored.
+        'fg1': (-2, 2), 'fg2': (-2, 2), 'fg3': (1, 3), 'fg4': (-2, 2) 
+    }
+    defaults = {
+        'ss_alpha': 0.8888888888888888, 'ss_beta': 1.4142135623730951,
+        'rp1': -0.672, 'rp2': 0.4897,
+        'ng1': -1.381, 'ng2': 2.627, 'ng3': -1.524, 'ng4': 1.336,
+        'fg1': -0.06489, 'fg2': 0.4911, 'fg3': 1.116, 'fg4': -0.1577
+    }
+
+# --- Bayesian Optimization ---
+print(f"Starting Bayesian Optimization for DOWNWIND={DOWNWIND}, MODEL={MODEL}...")
+print(f"ROI: X={X_LB}D to {X_UB}D")
+optimizer = BayesianOptimization(f=evaluate_rmse, pbounds=pbounds, random_state=1)
+optimizer.probe(params=defaults, lazy=True) # Add default parameters as a starting point
+optimizer.maximize(init_points=50, n_iter=200) # 50 initial random points, then 200 optimization steps
+
+best_params = optimizer.max['params']
+best_rmse = -optimizer.max['target'] # Convert back to positive RMSE
+print(f"\nOptimization complete. Best RMSE found: {best_rmse:.4f}")
+print("Best parameters:")
+for k, v in best_params.items():
+    print(f"  {k}: {v:.4f}")
+
+# --- Optimization Convergence Animation ---
+fig_ani, (ax1_ani, ax2_ani) = plt.subplots(1, 2, figsize=(15, 6))
+
+def update_plot(frame):
+    ax1_ani.clear()
+    ax2_ani.clear()
+
+    best_so_far_rmse = float('inf')
+    best_so_far

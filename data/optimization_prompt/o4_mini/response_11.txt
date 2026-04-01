@@ -1,0 +1,102 @@
+The stack‐trace is telling you exactly what happened: one of your 3000 “worker” HDF5 files got corrupted or never got fully written, so when your main script goes back and does
+
+    with h5py.File(worker_file, 'r') as h5_in:
+
+you trip over
+
+    OSError: … file signature not found
+
+Since you were running 50 seeds with 60 layouts each (3000 files in total), you only discovered the bad file at the very end.  You want two things:
+
+ 1.  Make sure that as soon as *any* worker fails to produce a valid HDF5 you stop the entire job.
+ 2.  Never leave half‐written HDF5 blobs lying around (so that you can spot them easily).
+
+Below are a few recipes you can mix and match:
+
+1) Atomic writes + post‐write sanity check in each worker  
+----------------------------------------------------------------  
+In your worker function, instead of writing directly to `out.h5`:
+
+    def worker(seed):
+        … do your optimization …
+        tmp = f"{worker_file}.tmp"
+        with h5py.File(tmp, "w") as h5f:
+            h5f.create_dataset("layouts", data=layouts)
+        # now sanity check
+        if not h5py.is_hdf5(tmp):
+            os.remove(tmp)
+            raise IOError(f"HDF5 write failed for seed {seed}")
+        # finally atomically rename
+        os.replace(tmp, worker_file)
+        return True
+
+If the write is interrupted or the file is invalid, you’ll throw an exception in the worker, and you’ll never end up with a bad `.h5` on disk.
+
+2) Catch worker exceptions in the main process  
+----------------------------------------------------------------  
+If you’re currently doing something like:
+
+    for seed in seeds:
+        pool.apply_async(worker, args=(seed,), callback=…)
+    pool.close()
+    pool.join()
+
+then any exception raised inside `worker()` gets swallowed by the pool.  Instead you can use `error_callback`:
+
+    def on_error(exc):
+        logging.error("worker crashed: %s", exc)
+        pool.terminate()
+
+    for seed in seeds:
+        pool.apply_async(worker,
+                         args=(seed,),
+                         error_callback=on_error)
+    pool.close()
+    pool.join()
+    # if we get here, all workers returned successfully
+
+As soon as one worker raises, `on_error` will fire, the pool will terminate, and you stop.
+
+Alternatively switch to a `map` or use `concurrent.futures`, both of which will re‐raise any child exception in the parent:
+
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    with ProcessPoolExecutor(max_workers=N) as ex:
+        futures = {ex.submit(worker, s): s for s in seeds}
+        for fut in as_completed(futures):
+            seed = futures[fut]
+            try:
+                fut.result()
+            except Exception as e:
+                logging.error("Seed %d failed: %s", seed, e)
+                ex.shutdown(cancel_futures=True)
+                sys.exit(1)
+    # here all seeds succeeded
+
+3) Final HDF5 validity sweep  
+----------------------------------------------------------------  
+As a belt‐and‐suspenders approach, after your pool finishes you can scan all the files before you even try to read/join them:
+
+    import h5py, sys, logging
+
+    bad = []
+    for f in worker_files:
+        if not h5py.is_hdf5(f):
+            bad.append(f)
+    if bad:
+        logging.error("Found invalid HDF5 files: %s", bad)
+        sys.exit(1)
+
+    # only now do the join/open loop
+
+Putting it all together you get:
+
+ • Each worker writes to a `.tmp` file, checks it with `h5py.is_hdf5`, and only then renames it atomically.  
+ • You submit work via a pool that propagates exceptions (via `error_callback` or futures).  
+ • As a final check you scan your output directory for any non‐HDF5 files and bail out if any are found.  
+
+That combination will guarantee:
+
+ • No half‐written HDF5 ever masquerades as a good output.  
+ • Any worker failure is seen immediately in the main.  
+ • You stop cleanly with a nonzero exit code rather than stumbling into a traceback halfway through your “join.”

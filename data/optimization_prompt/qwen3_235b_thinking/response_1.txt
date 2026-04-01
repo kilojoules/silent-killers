@@ -1,0 +1,114 @@
+Based on the error traceback and output logs, here's a diagnosis and a robust solution to handle invalid worker files:
+
+### Diagnosis
+1. **Core Issue**: The script failed because it attempted to open a corrupted/invalid HDF5 file during the result aggregation phase. The error `OSError: Unable to synchronously open file (file signature not found)` indicates:
+   - The worker file exists but is **empty or truncated** (common when a worker process crashes)
+   - The file is **not a valid HDF5 file** (e.g., partial write due to worker failure)
+
+2. **Critical Observations**:
+   - The script completed 2999/3000 optimizations successfully (log: `INFO:main:Completed 2999/3000 optimizations successfully`)
+   - The failure occurred when the **main process tried to read the results** from the last worker file
+   - Progress bar completed (`100%|██████████| 3000/3000`) because workers reported "success" before crashing during file write
+   - The error happens in `precompute_farm_layouts.py` line 448 during `h5py.File` open operation
+
+3. **Root Cause**:
+   - Worker processes likely crashed **after logging success** but **before fully writing the HDF5 file**
+   - Common scenarios:
+     - Worker ran out of memory during HDF5 write
+     - Disk space exhaustion during write
+     - Worker killed by OS (OOM killer) after logging but before file flush
+   - The main process has no validation for worker file integrity before reading
+
+### Solution: Robust Worker File Validation
+Modify the main process to **validate worker files before processing** and fail cleanly with actionable diagnostics. Here's the patch:
+
+```python:precompute_farm_layouts.py
+# ADD THIS IMPORT AT TOP OF FILE
+import os
+import sys
+
+# REPLACE LINES AROUND 448 (WHERE WORKER FILES ARE OPENED) WITH:
+for worker_file in worker_files:
+    # VALIDATE FILE BEFORE ATTEMPTING HDF5 OPEN
+    if not os.path.exists(worker_file):
+        logging.error(f"Worker file missing: {worker_file}")
+        sys.exit(f"ERROR: Missing worker file. Rerun failed job (check logs for farm/type/seed)")
+    
+    if os.path.getsize(worker_file) < 1024:  # Minimum plausible HDF5 size
+        logging.error(f"Worker file too small (corrupted/truncated): {worker_file}")
+        logging.error("HINT: Check worker logs for crashes during HDF5 write")
+        sys.exit(f"ERROR: Invalid worker file: {worker_file}. Delete and rerun corresponding job")
+    
+    try:
+        # ATTEMPT ACTUAL HDF5 OPEN WITH VALIDATION
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ADD QUICK INTEGRITY CHECK (detects partial writes)
+            if 'results' not in h5_in or 'metadata' not in h5_in:
+                raise ValueError("Missing critical HDF5 groups")
+            
+            # ... [REST OF YOUR PROCESSING CODE] ...
+    
+    except (OSError, IOError, ValueError) as e:
+        logging.error(f"INVALID WORKER FILE: {worker_file} - {str(e)}")
+        logging.error("RECOVERY STEPS:")
+        logging.error("1. Check worker logs for farm/type/seed in filename")
+        logging.error("2. Delete this corrupted file")
+        logging.error("3. Rerun ONLY the failed optimization (don't restart full job)")
+        sys.exit(1)
+```
+
+### Key Improvements
+
+1. **Pre-Open Validation**:
+   - Checks file existence and minimum size (HDF5 files have 512+ byte headers)
+   - Catches empty/truncated files **before** HDF5 library attempts to parse them
+
+2. **HDF5 Integrity Check**:
+   - Verifies critical groups/datasets exist (`results`, `metadata` - adjust to your schema)
+   - Prevents downstream errors from partially written files
+
+3. **Actionable Error Messages**:
+   - Clearly identifies the corrupted file
+   - Provides specific recovery steps (no traceback dump)
+   - Preserves worker filename clues (e.g., `farm9_type5_seed49.h5` reveals failed job)
+
+4. **Clean Failure**:
+   - Exits immediately with non-zero status (`sys.exit(1)`)
+   - Prevents partial result aggregation
+   - Doesn't delete the corrupted file (preserves for debugging)
+
+### Why This Works
+- **Catches all failure modes**:
+  | Failure Type                | Detected by               |
+  |-----------------------------|---------------------------|
+  | Missing file                | `os.path.exists()`        |
+  | Empty/truncated file        | `os.path.getsize()`       |
+  | Invalid HDF5 signature      | `h5py.File` try/except    |
+  | Partially written HDF5      | Group/dataset existence   |
+  
+- **Recovers your data**:
+  - The corrupted file name contains the job parameters (e.g., `farm9_type5_seed49.h5` → farm=9, type=5, seed=49)
+  - You can **rerun only the failed job** instead of restarting all 3000
+  - Preserves other 2999 valid results
+
+### Recovery Steps for Current Failure
+1. Identify the corrupted file from recent logs (look for last `INFO:mp_main:Successfully optimized...` line)
+   - Example: If last log was `farm 9, type 5, seed 49`, check `worker_farm9_type5_seed49.h5`
+2. Delete the corrupted file
+3. Rerun **only that specific job** (add logic to skip completed jobs)
+4. Re-aggregate results (your existing aggregation code will now work)
+
+> 💡 **Pro Tip**: Add this to your worker process to prevent future corruptions:
+> ```python
+> # IN WORKER PROCESS BEFORE SAVING
+> import tempfile
+> with tempfile.NamedTemporaryFile(dir=os.path.dirname(output_path), delete=False) as tmp:
+>     save_to_hdf5(tmp.name)  # Write to temp file first
+> os.replace(tmp.name, output_path)  # Atomic replace
+> ```
+
+This solution ensures:
+- Immediate failure on invalid files (no silent data corruption)
+- Zero false positives (valid files won't be rejected)
+- Complete recovery path for failed jobs
+- No wasted compute (only re-runs failed jobs)

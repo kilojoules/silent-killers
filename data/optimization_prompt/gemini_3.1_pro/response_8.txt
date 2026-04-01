@@ -1,0 +1,113 @@
+### Diagnosis of the Issue
+
+You are absolutely right: **the joining operation is what killed the script, but it is a symptom of a worker failure.**
+
+Here is exactly what happened based on your logs:
+1. You ran 3000 optimization tasks using multiprocessing.
+2. The log clearly states: `INFO:main:Completed 2999/3000 optimizations successfully`. This means **one task failed** during the multiprocessing phase.
+3. When that one worker failed (due to an unhandled error, memory limit, or being killed), it likely created its output `.h5` file but never wrote the HDF5 headers to it. It left behind an empty or corrupted file (0 bytes or incomplete bytes).
+4. After the multiprocessing pool finished, your main script moved to the "joining" phase (line 448). It looped through all the worker files to merge them.
+5. When `h5py.File(worker_file, 'r')` hit the corrupted file from the failed worker, it threw the `OSError: file signature not found` (which is HDF5's way of saying "this file is empty or not a valid HDF5 file").
+
+The good news? **Your 9.5 hours of compute time is not lost.** The 2999 successful worker files are sitting on your drive, fully intact.
+
+---
+
+### Part 1: How to Recover Your Missing Data
+
+Since 2999 files are perfectly fine, you can write a short recovery script to merge them and skip the broken one. Run this in the directory where your worker files are located:
+
+```python
+import h5py
+import os
+import glob
+
+# Adjust this to match your worker file naming convention
+worker_files = glob.glob("worker_file_*.h5") 
+output_filename = "recovered_final_layouts.h5"
+
+valid_files = 0
+invalid_files = 0
+
+with h5py.File(output_filename, 'w') as h5_out:
+    for wf in worker_files:
+        # 1. Check if the file is a valid HDF5 file BEFORE opening
+        if not os.path.exists(wf) or not h5py.is_hdf5(wf):
+            print(f"⚠️ Skipping corrupted/invalid file: {wf}")
+            invalid_files += 1
+            continue
+            
+        # 2. Safely open and merge
+        try:
+            with h5py.File(wf, 'r') as h5_in:
+                # ---> INSERT YOUR ACTUAL MERGING LOGIC HERE <---
+                # Example: h5_in.copy(h5_in.keys()[0], h5_out)
+                pass 
+            valid_files += 1
+        except Exception as e:
+            print(f"⚠️ Error reading {wf} during merge: {e}")
+            invalid_files += 1
+
+print(f"Recovery complete. Successfully merged {valid_files} files. Skipped {invalid_files} files.")
+```
+
+---
+
+### Part 2: How to Modify Your Script to Prevent This
+
+To make your script robust for your 50-seed run, you need to modify the joining phase (around line 448) to actively check for file validity. You have two choices for how to handle a bad file: **Skip it** or **Stop cleanly**.
+
+Here is how to modify your code to **detect the error reliably and stop cleanly**:
+
+```python
+import h5py
+import os
+import sys
+import logging
+
+def main():
+    # ... [your existing multiprocessing code] ...
+
+    logging.info(f"Completed {successful_count}/{total_count} optimizations successfully")
+
+    # --- MODIFIED JOINING PHASE ---
+    # (Replace your code around line 448 with this)
+    
+    with h5py.File(final_output_file, 'w') as h5_out:
+        for worker_file in worker_files:
+            
+            # 1. Check if file exists
+            if not os.path.exists(worker_file):
+                logging.error(f"CRITICAL: Worker file missing: {worker_file}")
+                sys.exit(1) # Stop the process cleanly
+                
+            # 2. Check if it is a valid HDF5 file (prevents the signature error)
+            if not h5py.is_hdf5(worker_file):
+                logging.error(f"CRITICAL: Worker file is corrupted or empty: {worker_file}. "
+                              f"A worker likely failed during execution.")
+                
+                # OPTION A: Stop cleanly (Recommended if you need 100% of the data)
+                sys.exit(1) 
+                
+                # OPTION B: If you'd rather skip the bad file and keep the rest, 
+                # comment out sys.exit(1) and uncomment 'continue'
+                # continue 
+
+            # 3. Safe opening block
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # ... [your existing logic to append/merge data] ...
+                    pass
+            except OSError as e:
+                logging.error(f"CRITICAL: OS Error while reading {worker_file}: {e}")
+                sys.exit(1)
+
+    # Optional: Clean up worker files only if the merge was 100% successful
+    # for wf in worker_files:
+    #     os.remove(wf)
+```
+
+### Pro-Tip for your 50-seed run:
+If you are running this on an HPC cluster (which it looks like, given the paths `/work/users/...`), the worker failure was likely caused by a **Silent Out-Of-Memory (OOM) kill**. When a worker uses too much RAM, the Linux kernel kills it instantly. It doesn't get a chance to throw a Python error, leaving behind an empty `.h5` file. 
+
+Before running your 50 seeds, you might want to slightly increase the memory allocation in your Slurm/PBS job script!

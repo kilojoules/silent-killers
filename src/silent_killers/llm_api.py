@@ -42,30 +42,32 @@ class AnthropicProvider(LLMProvider):
         self.model_name = model_name
 
     def get_completion(self, prompt: str, temperature: float = 0.7, max_tokens: int = 4096) -> str:
-        response = self.client.messages.create(
+        chunks = []
+        with self.client.messages.stream(
             model=self.model_name,
             max_tokens=max_tokens,
             messages=[{"role": "user", "content": prompt}],
             temperature=temperature,
-        )
-        return response.content[0].text or ""
+        ) as stream:
+            for text in stream.text_stream:
+                chunks.append(text)
+        return "".join(chunks)
 
 class GoogleProvider(LLMProvider):
     def __init__(self, model_name: str):
-        import google.generativeai as genai
-        genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
+        from google import genai
+        self.client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
         self.model_name = model_name
-        self.client = genai.GenerativeModel(self.model_name)
-        self._genai = genai
 
     def get_completion(self, prompt: str, temperature: float = 0.7, max_tokens: int = 4096) -> str:
-        generation_config = self._genai.types.GenerationConfig(
-            temperature=temperature,
-            max_output_tokens=max_tokens
-        )
-        response = self.client.generate_content(
-            prompt,
-            generation_config=generation_config
+        from google.genai import types
+        response = self.client.models.generate_content(
+            model=self.model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                max_output_tokens=max_tokens,
+            ),
         )
         return response.text
 
@@ -76,6 +78,45 @@ class DeepSeekProvider(LLMProvider):
         self.client = OpenAI(
             api_key=os.getenv("DEEPSEEK_API_KEY"),
             base_url="https://api.deepseek.com",
+        )
+        self.model_name = model_name
+
+    def get_completion(self, prompt: str, temperature: float = 0.7, max_tokens: int = 4096) -> str:
+        response = self.client.chat.completions.create(
+            model=self.model_name,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        return response.choices[0].message.content or ""
+
+class TogetherProvider(LLMProvider):
+    """Provider for models hosted on Together AI (OpenAI-compatible API)."""
+    def __init__(self, model_name: str):
+        from openai import OpenAI
+        self.client = OpenAI(
+            api_key=os.getenv("TOGETHER_API_KEY"),
+            base_url="https://api.together.xyz/v1",
+        )
+        self.model_name = model_name
+
+    def get_completion(self, prompt: str, temperature: float = 0.7, max_tokens: int = 4096) -> str:
+        response = self.client.chat.completions.create(
+            model=self.model_name,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        return response.choices[0].message.content or ""
+
+class OpenRouterProvider(LLMProvider):
+    """Provider for models hosted on OpenRouter (OpenAI-compatible API)."""
+    def __init__(self, model_name: str):
+        from openai import OpenAI
+        self.client = OpenAI(
+            api_key=os.getenv("OPENROUTER_API_KEY"),
+            base_url="https://openrouter.ai/api/v1",
         )
         self.model_name = model_name
 

@@ -1,0 +1,87 @@
+The reason you only discover the bad file at the very end is that you never actually check that each of the 3 000 little HDF5 files is really “good” as soon as it is written, nor do you let exceptions in your workers bubble back up to the parent process.  You write files in parallel, then at the end you loop over all 3 000, do an un-guarded
+
+    with h5py.File(worker_file,'r') as h5:
+
+and only then crash with an OSError on the one truncated file.
+
+There are two pieces to a clean solution:
+
+1.  
+   In each worker, wrap your write in a try/except so that any error in the optimization or the HDF5 write actually raises an exception out of the worker.  If you are using multiprocessing.Pool or concurrent.futures, an exception in a worker will automatically propagate back to the main process when you call `map` or `future.result()`.  You will never silently produce a corrupt file.
+
+   Example sketch with `concurrent.futures.ProcessPoolExecutor`:
+
+     from concurrent.futures import ProcessPoolExecutor, as_completed
+
+     def worker(seed):
+         try:
+             outfn = f"farm_{seed:04d}.h5.tmp"
+             with h5py.File(outfn,'w') as h5:
+                 # … do your work, write datasets …
+                 pass
+             # atomic rename to final name:
+             os.rename(outfn, outfn[:-4])
+             return outfn[:-4]
+         except Exception:
+             # if something goes wrong, remove the half‐written file
+             if os.path.exists(outfn):
+                 os.remove(outfn)
+             # re-raise to tell the parent to abort
+             raise
+
+     seeds = list(range(50))
+     with ProcessPoolExecutor() as exe:
+         futures = {exe.submit(worker,s):s for s in seeds}
+         good_files = []
+         for fut in as_completed(futures):
+             seed = futures[fut]
+             try:
+                 fn = fut.result()    # will re-raise if the worker failed
+             except Exception as e:
+                 logger.error(f"worker for seed {seed} failed: {e}")
+                 sys.exit(1)
+             else:
+                 good_files.append(fn)
+
+   Because you never get past `fut.result()` if the worker raised, you stop immediately on the first bad file.
+
+2.  
+   If you absolutely must write files in one step and then read them all in a separate “joining” step, you can still be defensive in the joiner:
+
+   –   Before opening, test whether it’s a valid HDF5:
+
+        import h5py, os, sys, logging
+
+        MIN_EXPECTED_SIZE = 1024  # bytes, tweak to your minimum
+        for fn in all_worker_files:
+            size = os.path.getsize(fn)
+            if size < MIN_EXPECTED_SIZE:
+                logging.error(f"{fn} is too small ({size} bytes), likely corrupt")
+                sys.exit(1)
+            if not h5py.is_hdf5(fn):
+                logging.error(f"{fn} is not recognized as HDF5")
+                sys.exit(1)
+
+            try:
+                with h5py.File(fn,'r') as h5:
+                    # read your data…
+                    pass
+            except OSError as e:
+                logging.error(f"failed to open {fn}: {e}")
+                sys.exit(1)
+
+   –   You can also write a tiny “finished” attribute into each file just before you close it:
+
+        h5.attrs['SUCCESS'] = True
+
+     and then check for that flag in the joiner:
+
+        if 'SUCCESS' not in h5.attrs:
+            logging.error(f"{fn} did not finish cleanly")
+            sys.exit(1)
+
+By adopting one (or both) of these patterns you will immediately:
+
+  1. detect partial/corrupt worker files,
+  2. bail out the entire run cleanly on the first failure, and
+  3. avoid spending hours running the other 2 999 jobs only to crash at the very end.

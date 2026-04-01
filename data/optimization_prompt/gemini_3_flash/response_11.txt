@@ -1,0 +1,111 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic HDF5 error. It means the file existing on disk is **not a valid HDF5 file**.
+
+**What likely happened:**
+1.  **Partial Write/Crash:** One of your worker processes (likely the one handling the 3000th task or a late-stage seed) was interrupted, crashed, or ran out of disk space/quota while writing its specific HDF5 file.
+2.  **Empty File:** The file was created on the file system (so `os.path.exists` is true), but the HDF5 header (the "signature") was never written.
+3.  **The "Joining" Failure:** Your `main` script waited for all workers to finish. When it began the "joining" phase to merge the results, it tried to open that corrupted/empty file, and `h5py` threw the exception because it didn't recognize the file format.
+
+Since this happened at **2999/3000**, you have 99.9% of your data sitting there, but the script crashed right before it could finalize the master file.
+
+---
+
+### How to Modify the Script for Reliability
+
+To prevent a 9-hour run from failing at the very last second, you should implement **Validation**, **Atomic Writes**, and **Graceful Merging**.
+
+#### 1. Validate HDF5 Files Before Opening
+Instead of assuming every file in your list is healthy, use `h5py.is_hdf5()` to check the signature before attempting to open it.
+
+```python
+import h5py
+import os
+
+# Inside your main() joining loop:
+if not os.path.exists(worker_file):
+    print(f"Warning: Worker file {worker_file} is missing!")
+    continue
+
+if not h5py.is_hdf5(worker_file):
+    print(f"CRITICAL: Worker file {worker_file} is corrupted or empty!")
+    # Option A: Skip and keep going to save the 2999 others
+    # Option B: raise RuntimeError to stop immediately
+    continue 
+
+with h5py.File(worker_file, 'r') as h5_in:
+    # ... merge logic ...
+```
+
+#### 2. Implement "Atomic" Writes in Workers
+To ensure you never have a half-written HDF5 file that looks "valid" to the filesystem, workers should write to a temporary file and rename it only when finished.
+
+**In your worker function:**
+```python
+import os
+import h5py
+
+def worker_task(output_path, ...):
+    temp_path = output_path + ".tmp"
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # ... perform optimization and write data ...
+            f.flush()
+        
+        # Only rename once the file is closed and successfully written
+        os.replace(temp_path, output_path)
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path) # Clean up the mess
+        raise e
+```
+
+#### 3. Add a "Strict" Check at the End
+If you want the script to stop the process if *any* file is invalid, check them all before starting the merge:
+
+```python
+# Before starting the merge loop
+invalid_files = [f for f in worker_files if not h5py.is_hdf5(f)]
+if invalid_files:
+    print(f"Error: {len(invalid_files)} worker files are invalid/corrupted.")
+    for f in invalid_files:
+        print(f" - Bad file: {f}")
+    sys.exit(1) # Stop before we waste time merging
+```
+
+---
+
+### How to Recover Your Data Now
+
+You don't need to re-run the 9-hour optimization. You can manually merge the 2999 good files and ignore the 1 bad one.
+
+**Run this snippet to identify the culprit and save the rest:**
+
+```python
+import h5py
+import os
+
+worker_files = [...] # Your list of worker file paths
+master_file = "recovered_data.h5"
+
+with h5py.File(master_file, 'w') as h5_out:
+    for f_path in worker_files:
+        if not os.path.exists(f_path):
+            continue
+            
+        if h5py.is_hdf5(f_path):
+            with h5py.File(f_path, 'r') as h5_in:
+                # Copy data from h5_in to h5_out
+                # Example:
+                for key in h5_in.keys():
+                    h5_in.copy(key, h5_out)
+        else:
+            print(f"Skipping corrupted file: {f_path}")
+
+print("Recovery complete. Check 'recovered_data.h5'")
+```
+
+### Summary of Recommendations
+1.  **Check `is_hdf5()`**: Never open a file in a loop without checking if it's valid first.
+2.  **Use `.tmp` files**: Rename the file only after the worker successfully closes it.
+3.  **Disk Quota**: Check if you hit a disk quota. 3000 HDF5 files can sometimes hit "inode" limits (total number of files) even if you have disk space left.

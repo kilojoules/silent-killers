@@ -1,0 +1,193 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files are corrupted** (invalid file signature), likely due to:
+
+1. **Incomplete writes** - A worker process crashed/was killed mid-write before flushing to disk
+2. **Concurrent access** - Multiple workers writing to the same file simultaneously
+3. **Disk I/O failure** - Incomplete file transfer or storage error
+
+The problem occurs in the **join phase** (line 448) when the main process tries to read worker output files.
+
+## Solution: Robust Error Detection & Recovery
+
+Here's a modified script with comprehensive safeguards:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, timeout=10):
+    """
+    Validate HDF5 file integrity before processing.
+    
+    Returns:
+        (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Attempt to read file metadata
+            _ = f.keys()
+            return True, None
+    except OSError as e:
+        return False, f"HDF5 signature error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error reading HDF5: {str(e)}"
+
+def safe_merge_worker_files(worker_files, output_file, max_retries=3):
+    """
+    Safely merge worker files with validation and error handling.
+    
+    Raises:
+        RuntimeError: If any worker file is invalid or merge fails
+    """
+    logger.info(f"Validating {len(worker_files)} worker files...")
+    
+    # Phase 1: Validate all files BEFORE attempting merge
+    invalid_files = []
+    for i, worker_file in enumerate(worker_files):
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        if not is_valid:
+            invalid_files.append((worker_file, error_msg))
+            logger.error(f"[{i+1}/{len(worker_files)}] INVALID: {error_msg}")
+        else:
+            logger.debug(f"[{i+1}/{len(worker_files)}] Valid: {worker_file}")
+    
+    # Phase 2: Handle invalid files
+    if invalid_files:
+        logger.error(f"\n{'='*60}")
+        logger.error(f"CRITICAL: {len(invalid_files)} corrupted worker file(s) detected!")
+        logger.error(f"{'='*60}")
+        for filepath, error in invalid_files:
+            logger.error(f"  - {filepath}: {error}")
+        
+        # Attempt recovery from backup
+        recovered = attempt_recovery(invalid_files)
+        if not recovered:
+            raise RuntimeError(
+                f"Cannot proceed: {len(invalid_files)} worker file(s) are corrupted "
+                "and no backups available. Stopping cleanly."
+            )
+    
+    # Phase 3: Merge valid files
+    logger.info("Merging valid worker files...")
+    try:
+        with h5py.File(output_file, 'w') as h5_out:
+            for worker_file in worker_files:
+                try:
+                    with h5py.File(worker_file, 'r') as h5_in:
+                        for key in h5_in.keys():
+                            h5_in.copy(key, h5_out)
+                except Exception as e:
+                    logger.error(f"Failed to merge {worker_file}: {e}")
+                    raise
+        logger.info(f"Successfully merged to {output_file}")
+    except Exception as e:
+        logger.error(f"Merge operation failed: {e}")
+        raise RuntimeError(f"Failed to merge worker files: {e}")
+
+def attempt_recovery(invalid_files):
+    """
+    Attempt to recover from backup or checkpoint files.
+    
+    Returns:
+        True if recovery successful, False otherwise
+    """
+    logger.warning("Attempting recovery from backups...")
+    
+    for filepath, _ in invalid_files:
+        backup_path = filepath + ".backup"
+        checkpoint_path = filepath + ".checkpoint"
+        
+        for alt_path in [backup_path, checkpoint_path]:
+            if os.path.exists(alt_path):
+                is_valid, _ = validate_hdf5_file(alt_path)
+                if is_valid:
+                    logger.info(f"Recovering {filepath} from {alt_path}")
+                    os.replace(alt_path, filepath)
+                    return True
+    
+    return False
+
+def main():
+    """Main execution with error handling."""
+    try:
+        # ... your optimization code ...
+        
+        # Collect worker files
+        worker_files = [f"worker_{i}.h5" for i in range(num_workers)]
+        
+        # Validate and merge with robust error handling
+        safe_merge_worker_files(worker_files, "output.h5")
+        
+        logger.info("✓ Process completed successfully")
+        
+    except RuntimeError as e:
+        logger.critical(f"✗ Fatal error: {e}")
+        logger.critical("Cleaning up and stopping...")
+        # Cleanup partial files
+        cleanup_partial_files()
+        exit(1)
+    except Exception as e:
+        logger.critical(f"✗ Unexpected error: {e}")
+        exit(1)
+
+def cleanup_partial_files():
+    """Remove incomplete output files."""
+    for f in Path(".").glob("worker_*.h5"):
+        if os.path.getsize(f) < 1024:  # Less than 1KB = likely incomplete
+            logger.info(f"Removing incomplete file: {f}")
+            f.unlink()
+
+if __name__ == "__main__":
+    main()
+```
+
+## Additional Safeguards for Worker Processes
+
+Modify your worker function to ensure atomic writes:
+
+```python
+def worker_optimize(task_id, output_dir):
+    """Worker with atomic file writes."""
+    temp_file = f"{output_dir}/worker_{task_id}.h5.tmp"
+    final_file = f"{output_dir}/worker_{task_id}.h5"
+    
+    try:
+        with h5py.File(temp_file, 'w') as f:
+            # ... do optimization work ...
+            f.flush()  # Explicit flush before closing
+        
+        # Atomic rename only after successful completion
+        os.replace(temp_file, final_file)
+        logger.info(f"Worker {task_id} completed successfully")
+        
+    except Exception as e:
+        logger.error(f"Worker {task_id} failed: {e}")
+        # Cleanup temp file
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
+```
+
+## Key Improvements
+
+| Issue | Solution |
+|-------|----------|
+| **No pre-validation** | Validate all files before merge attempt |
+| **Silent failures** | Explicit error logging and reporting |
+| **No recovery mechanism** | Backup/checkpoint support |
+| **Incomplete writes** | Atomic writes with `.tmp` pattern |
+| **No cleanup** | Remove partial files on failure |
+| **No early exit** | Raise `RuntimeError` to stop cleanly |
+
+This ensures you'll catch corrupted files **immediately** and can re-run only the failed workers rather than losing 50 seeds of work.

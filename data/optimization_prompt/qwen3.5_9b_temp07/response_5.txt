@@ -1,0 +1,113 @@
+Based on the traceback and your description, here is the diagnosis and the solution to modify your script.
+
+### 1. Diagnosis
+
+**The Root Cause:**
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open a file that is either:
+1.  **Corrupted:** The HDF5 header is missing or truncated.
+2.  **Empty:** The file size is 0 bytes.
+3.  **Not an HDF5 file:** It might be a text log, a temporary lock file, or a partial download that wasn't saved correctly.
+4.  **Deleted/Moved:** The file pointer pointed to a path that no longer exists or was renamed.
+
+**Why the "Joining Operation" Suspected?**
+You mentioned, *"It looks like the joining operation is what killed us?"*
+*   **If you are joining DataFrames** *before* saving the workers: A join operation that fails silently or produces an empty result could result in an empty HDF5 file being saved. When the main loop later tries to read this empty file, h5py throws the "signature not found" error.
+*   **If you are joining results** *after* saving: The join itself doesn't cause the `File('r')` error. However, if the join logic crashes and leaves a worker file in an incomplete state, or if the join logic incorrectly identifies which files exist, it could lead to this.
+
+**The Immediate Symptom:**
+The script successfully optimized 2999 items but failed on the **3000th** item. This suggests the error happened during the final batch processing or the specific worker generation for seed #3000 (or whatever index corresponds to the last run).
+
+---
+
+### 2. Solution: Robust Error Handling
+
+To ensure the error is detected reliably and the process stops cleanly, you need to:
+1.  **Wrap the file opening** in a `try-except` block specifically for `OSError`.
+2.  **Validate file existence and size** *before* attempting to open it.
+3.  **Force a clean exit** (raise a specific error or exit the program) immediately upon detection so the script doesn't continue in a broken state.
+
+#### Modified Code Snippet
+
+Locate the section in `precompute_farm_layouts.py` around **line 448** where `h5py.File` is opened. Replace the existing logic with this robust pattern:
+
+```python
+import os
+import sys
+
+# ... inside your main() function where you process worker files ...
+
+for worker_idx, worker_file in enumerate(worker_files):
+    # 1. Pre-validation: Check if file exists and has content
+    if not os.path.exists(worker_file):
+        print(f"[CRITICAL] Worker file not found: {worker_file}")
+        sys.exit(1)
+    
+    if os.path.getsize(worker_file) == 0:
+        print(f"[CRITICAL] Worker file is empty (likely corrupted or empty join result): {worker_file}")
+        sys.exit(1)
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... your existing reading and processing logic here ...
+            data = h5_in[...] 
+            # Process data...
+            
+    except OSError as e:
+        # This catches the "file signature not found" and other file open errors
+        print(f"[FATAL ERROR] Failed to open worker file: {worker_file}")
+        print(f"Error Details: {e}")
+        
+        # Optional: Check if the file is corrupted by checking the first few bytes
+        # This helps debug if the file type is wrong
+        if os.path.exists(worker_file):
+            try:
+                with open(worker_file, 'rb') as f:
+                    header = f.read(8)
+                    print(f"File header hex: {header.hex()} (Expected HDF5 magic: 89 hex 48 44 46 53)")
+            except:
+                pass
+                
+        # Stop the process cleanly
+        print("Stopping process due to invalid worker file.")
+        sys.exit(1)
+        
+    except Exception as e:
+        # Catch any other unexpected errors to prevent silent failures
+        print(f"[UNEXPECTED ERROR] Processing failed for {worker_file}: {e}")
+        sys.exit(1)
+
+# Only reach here if ALL workers were valid
+print("All worker files validated and processed successfully.")
+```
+
+### 3. Additional Debugging Steps
+
+If you want to recover the missing data or understand why the file became invalid, perform these checks:
+
+#### A. Check the Specific File
+Run this command in your terminal to see what the problematic file actually is (replace `<path_to_last_worker.h5>` with the actual filename):
+
+```bash
+# Check if it's empty
+ls -lh <path_to_last_worker.h5>
+
+# Check the file header (HDF5 files start with 0x89 0x48 0x44 0x46 0x53)
+hexdump -C <path_to_last_worker.h5> | head -n 2
+```
+*   **If the size is 0K:** The file was created but never written to (likely an empty DataFrame join result). You will need to re-run the optimization for that specific seed.
+*   **If the header is garbage text:** The file writing process crashed mid-save.
+
+#### B. Re-run with Parallelism Control
+Since you were running 3000 optimizations, you might be generating worker files in parallel. If the parallel job for seed #3000 crashed *before* saving the file, the main thread might still have the path in its list.
+*   **Fix:** Ensure your parallelization logic (if `multiprocessing` or `joblib` is used) verifies the file was successfully written to disk before adding it to the `worker_files` list passed to the main loop.
+
+#### C. Verify the "Join" Logic
+If you suspect the join operation caused the empty file:
+1.  Add a `print(f"Joins completed: {len(result)} rows")` immediately after your join operation but before `to_hdf5`.
+2.  If the length is 0, your join criteria is too strict, or the source data is missing for that seed. You must fix the join logic before the file writing step to prevent creating empty `.h5` files.
+
+### Summary of Action Plan
+1.  **Apply the code modification** above to catch `OSError` and `os.path` errors explicitly.
+2.  **Inspect the failed file** using `ls -lh` and `hexdump` to confirm if it is empty or corrupted.
+3.  **Re-run the failed seed** individually to generate a fresh, valid worker file.
+4.  If the join consistently produces empty results, debug the join query logic rather than the file I/O logic.

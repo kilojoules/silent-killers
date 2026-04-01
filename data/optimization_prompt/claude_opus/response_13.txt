@@ -1,0 +1,247 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted or incomplete. The error "file signature not found" typically means the file doesn't have a valid HDF5 header. This likely happened because a worker process was interrupted while writing to its file.
+
+Here's how to modify the script to handle this issue more robustly:
+
+## 1. Add validation before the join operation:
+
+```python
+def validate_worker_file(filepath):
+    """Check if a worker HDF5 file is valid and can be opened."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            if 'results' not in f:
+                return False, "Missing 'results' group"
+            # You could add more validation here
+            return True, None
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    # ... existing code ...
+    
+    # After all workers complete, validate files before joining
+    print("\nValidating worker files...")
+    valid_files = []
+    invalid_files = []
+    
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_worker_file(worker_file)
+        if is_valid:
+            valid_files.append(worker_file)
+        else:
+            invalid_files.append((worker_file, error_msg))
+            logging.error(f"Invalid worker file {worker_file}: {error_msg}")
+    
+    if invalid_files:
+        print(f"\nWARNING: {len(invalid_files)} worker files are invalid:")
+        for file, error in invalid_files:
+            print(f"  - {file}: {error}")
+        
+        # Ask user whether to continue with valid files only
+        if len(valid_files) > 0:
+            response = input(f"\nContinue with {len(valid_files)} valid files? (y/n): ")
+            if response.lower() != 'y':
+                print("Aborting.")
+                return
+        else:
+            print("No valid worker files found. Aborting.")
+            return
+```
+
+## 2. Add recovery mechanism to extract data from partial files:
+
+```python
+def recover_partial_results(worker_file):
+    """Try to recover any valid data from a corrupted HDF5 file."""
+    recovered_data = []
+    try:
+        # Try opening with different drivers or modes
+        with h5py.File(worker_file, 'r', libver='earliest') as f:
+            if 'results' in f:
+                results_group = f['results']
+                for key in results_group.keys():
+                    try:
+                        data = results_group[key][:]
+                        recovered_data.append((key, data))
+                    except:
+                        continue
+    except:
+        # If standard opening fails, try reading raw bytes
+        try:
+            import struct
+            with open(worker_file, 'rb') as f:
+                # This is a last-resort attempt - would need proper HDF5 parsing
+                pass
+        except:
+            pass
+    
+    return recovered_data
+```
+
+## 3. Add checkpointing during worker execution:
+
+```python
+def optimize_layouts_worker(args):
+    worker_id, tasks, output_file, lock = args
+    
+    # Create a checkpoint file for this worker
+    checkpoint_file = f"{output_file}.checkpoint"
+    completed_tasks = set()
+    
+    # Load existing checkpoint if it exists
+    if os.path.exists(checkpoint_file):
+        try:
+            with open(checkpoint_file, 'r') as f:
+                completed_tasks = set(json.load(f))
+        except:
+            pass
+    
+    with h5py.File(output_file, 'a') as h5f:
+        if 'results' not in h5f:
+            results_group = h5f.create_group('results')
+        else:
+            results_group = h5f['results']
+        
+        for task_idx, (farm_id, turbine_type, seed) in enumerate(tasks):
+            task_key = f"{farm_id}_{turbine_type}_{seed}"
+            
+            # Skip if already completed
+            if task_key in completed_tasks:
+                continue
+            
+            try:
+                # ... existing optimization code ...
+                
+                # After successful optimization, update checkpoint
+                completed_tasks.add(task_key)
+                with open(checkpoint_file, 'w') as f:
+                    json.dump(list(completed_tasks), f)
+                
+            except Exception as e:
+                logging.error(f"Worker {worker_id}: Error in task {task_key}: {str(e)}")
+                continue
+    
+    # Clean up checkpoint file on successful completion
+    if os.path.exists(checkpoint_file):
+        os.remove(checkpoint_file)
+```
+
+## 4. Add file locking to prevent corruption:
+
+```python
+import fcntl  # On Unix/Linux
+# or use msvcrt on Windows
+
+def safe_write_to_hdf5(filepath, group_name, dataset_name, data):
+    """Write to HDF5 file with file locking to prevent corruption."""
+    max_retries = 5
+    retry_delay = 1.0
+    
+    for attempt in range(max_retries):
+        try:
+            with open(filepath, 'r+b') as file_handle:
+                # Acquire exclusive lock
+                fcntl.flock(file_handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    with h5py.File(filepath, 'a') as h5f:
+                        if group_name not in h5f:
+                            group = h5f.create_group(group_name)
+                        else:
+                            group = h5f[group_name]
+                        
+                        if dataset_name in group:
+                            del group[dataset_name]
+                        
+                        group.create_dataset(dataset_name, data=data)
+                        h5f.flush()
+                finally:
+                    # Release lock
+                    fcntl.flock(file_handle.fileno(), fcntl.LOCK_UN)
+                return True
+        except Exception as e:
+            if attempt < max_retries - 1:
+                time.sleep(retry_delay)
+                continue
+            else:
+                raise
+    return False
+```
+
+## 5. Add a recovery script to salvage existing data:
+
+```python
+# recover_incomplete_run.py
+import h5py
+import os
+import glob
+import logging
+
+def recover_incomplete_optimization(worker_pattern="worker_*.h5", output_file="recovered_results.h5"):
+    """Recover data from an incomplete optimization run."""
+    
+    worker_files = glob.glob(worker_pattern)
+    print(f"Found {len(worker_files)} worker files")
+    
+    recovered_count = 0
+    failed_files = []
+    
+    with h5py.File(output_file, 'w') as h5_out:
+        results_out = h5_out.create_group('results')
+        
+        for worker_file in worker_files:
+            print(f"\nProcessing {worker_file}...")
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    if 'results' in h5_in:
+                        results_in = h5_in['results']
+                        for key in results_in.keys():
+                            try:
+                                data = results_in[key][:]
+                                results_out.create_dataset(key, data=data)
+                                recovered_count += 1
+                            except Exception as e:
+                                print(f"  Failed to recover {key}: {e}")
+                print(f"  Recovered {len(results_in)} results")
+            except Exception as e:
+                print(f"  Failed to open file: {e}")
+                failed_files.append(worker_file)
+    
+    print(f"\nRecovery complete:")
+    print(f"  Total recovered: {recovered_count}")
+    print(f"  Failed files: {len(failed_files)}")
+    
+    return output_file
+
+if __name__ == "__main__":
+    recover_incomplete_optimization()
+```
+
+## To recover your current data:
+
+1. First, try the recovery script above to salvage what you can from the existing worker files.
+
+2. Check which specific optimization was missing (you completed 2999/3000):
+```python
+# Find the missing optimization
+expected_tasks = [(farm_id, turbine_type, seed) 
+                  for farm_id in range(10) 
+                  for turbine_type in range(6) 
+                  for seed in range(50)]
+
+# Load recovered results and find what's missing
+with h5py.File('recovered_results.h5', 'r') as f:
+    existing_keys = set(f['results'].keys())
+    
+missing = []
+for farm_id, turbine_type, seed in expected_tasks:
+    key = f"{farm_id}_{turbine_type}_{seed}"
+    if key not in existing_keys:
+        missing.append((farm_id, turbine_type, seed))
+
+print(f"Missing optimizations: {missing}")
+```
+
+3. Run just the missing optimization(s) separately.
+
+This approach will make your script much more resilient to failures and allow you to recover from incomplete runs.

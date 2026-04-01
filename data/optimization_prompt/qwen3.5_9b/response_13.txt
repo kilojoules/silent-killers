@@ -1,0 +1,102 @@
+### Diagnosis
+
+**The Problem:** Your script is encountering a **corrupted HDF5 file**.
+The error `OSError: Unable to synchronously open file (file signature not found)` is the definitive sign that the file exists on your disk, but it is not a valid HDF5 file. It is likely a "truncated" file (stopped writing before completion) or an empty file.
+
+**Why it happened:**
+1.  **Generation Phase vs. Validation Phase:** Your log shows `Optimizing layouts: 100%`. This means the script successfully *generated* the output files for 3000 items.
+2.  **The Crash:** The crash happens *after* the loop finishes (`INFO:main:Completed 2999/3000...`), likely during the **aggregation/reading phase** (the "joining operation").
+3.  **The Culprit:** The worker process responsible for generating the **3000th file** (or the specific one it tried to read) crashed or was killed while writing the file to disk. It started the file but didn't finish the header, resulting in invalid "garbage" data instead of a valid HDF5 signature.
+4.  **Why the join failed:** Your script iterates through the generated files to combine them. When it hit the 3000th file, it couldn't open it, causing the traceback.
+
+---
+
+### Solution: Reliable Detection & Clean Stop
+
+You need to wrap the file reading operation in a `try...except` block. This will catch the specific `OSError` and allow the script to report exactly which file is broken before exiting.
+
+Here is how you should modify the code around **line 448**:
+
+```python
+import os
+import sys
+import h5py
+
+# ... inside your main function where you read the worker_file ...
+
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # Your joining/aggregation logic goes here
+        data = h5_in[...]
+        # ... update your results list ...
+    
+except OSError as e:
+    # 1. Identify the specific bad file
+    bad_file = worker_file
+    print(f"\n======= CRITICAL ERROR DETECTED =======")
+    print(f"Worker File Invalid: {bad_file}")
+    print(f"Reason: {str(e)}")
+    
+    # 2. Clean up the corrupted file to prevent future hangs
+    if os.path.exists(bad_file):
+        os.remove(bad_file)
+        print(f"Cleaning up corrupted file: {bad_file}")
+    
+    # 3. Stop the process cleanly with a clear exit code
+    # This ensures the shell knows the job failed, but didn't hang
+    print("Stopping process due to invalid worker data.")
+    sys.exit(1)
+
+except Exception as e:
+    # Catch any other unexpected errors just in case
+    print(f"Unexpected error reading {worker_file}: {e}")
+    sys.exit(1)
+```
+
+### How to Recover the Missing Data
+
+Since you mentioned you have the files and want to recover:
+
+1.  **Locate the Corrupted File:**
+    Based on the traceback, the script stopped at the very last iteration. The file corresponding to the 3000th item (likely `farm_9_type_5_seed_49` or similar depending on your naming convention) is almost certainly the bad one.
+    *   Look in your working directory for `.h5` or `.hdf5` files that look incomplete (check file sizes in a text editor or `ls -lh`).
+
+2.  **Do NOT run the script again immediately:**
+    If the script generates files sequentially, running it again might overwrite the missing data with *new* invalid data if the underlying generation logic is unstable.
+
+3.  **Retry Strategy:**
+    *   **Option A (Best):** Delete the corrupted file (as the code above does). Do not manually delete the others. If the script is designed to resume from a checkpoint, run it again.
+    *   **Option B (If no checkpoint):** If the script does not support resuming, you may need to regenerate the worker for the specific seed/farm that failed. Since the log says `Completed 2999/3000`, the 2999 files are likely fine. You can keep them, but the 3000th needs to be fixed.
+
+### Prevention for Future Runs
+
+To prevent this from happening again, ensure your workers write files **atomically**.
+
+1.  **Write to Temp, Then Rename:** Worker processes should write the HDF5 file to a temporary file (e.g., `.worker_file.h5.tmp`), call `flush()`, and verify size before `os.rename()` it to the final name. This ensures if the process crashes, no partial file is left behind.
+2.  **Check File Integrity Before Reading:** Before `h5py.File`, check the file signature.
+    ```python
+    import h5py
+    import struct
+    
+    # Check if file exists and has a valid HDF5 signature
+    def is_valid_hdf5(filepath):
+        try:
+            with open(filepath, 'rb') as f:
+                f.seek(0)
+                # HDF5 files start with " HDF5"
+                header = f.read(7)
+                return header == b'\x89HDF5'
+        except Exception:
+            return False
+
+    if not is_valid_hdf5(worker_file):
+        print(f"Skipping invalid file: {worker_file}")
+        continue 
+    ```
+    *Note: Your current error implies `h5py` is doing the check internally, but catching the exception is the most robust way.*
+
+### Summary of Actions
+1.  **Modify the script** to wrap the `h5py.File` opening in `try/except OSError`.
+2.  **Add `sys.exit(1)`** inside the exception block to ensure it stops cleanly.
+3.  **Delete the corrupted file** manually if you want to keep the directory clean.
+4.  **Re-run the script**. It will likely skip the bad file (if you handle it gracefully) or stop cleanly so you know exactly which one failed.

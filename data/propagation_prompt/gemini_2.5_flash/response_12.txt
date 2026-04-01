@@ -1,0 +1,254 @@
+This is an ambitious and excellent request! Propagating uncertainties and performing Sobol sensitivity analysis on a spatial output like a flow field is quite advanced.
+
+Here's a Python script that addresses your requirements using `py_wake` for wind farm simulations and `SALib` for Sobol sensitivity analysis.
+
+**Key Concepts Used:**
+
+1.  **Realistic Measurement Uncertainties:** We'll define ranges for key atmospheric parameters (`WS`, `WD`, `TI`, `z0`) that represent typical measurement uncertainties.
+2.  **Sobol Sampling (`SALib`):** Generates a quasi-random sequence of input parameters across their defined uncertainty ranges.
+3.  **PyWake Simulation:** For each sample, `py_wake` calculates the `WS_eff` (effective wind speed at the rotor plane) across a defined grid.
+4.  **Spatial Sobol Analysis:** Instead of a single scalar output, we'll have a `WS_eff` value for *each point* in the flow field. We then perform Sobol analysis *independently for each grid point* to get a spatial map of sensitivity indices.
+5.  **Time Sensitivity (Scenarios):** We'll simulate different "times" by defining a few distinct *nominal* wind conditions (e.g., low wind, medium wind, high wind, different directions). For each nominal condition, we'll apply the uncertainties around that specific condition. This effectively shows how sensitivity changes under different operating points.
+6.  **Visualization:** `matplotlib` will be used to plot the resulting Sobol sensitivity maps for `WS_eff`.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+import os
+from tqdm import tqdm
+
+from py_wake.site._site import Site
+from py_wake.wind_turbines import WindTurbines
+from py_wake.wind_turbines.power_ct_functions import PowerCtTabular
+from py_wake.superposition_models import LinearSum
+from py_wake.deficit_models import NOJ, Fuga
+from py_wake.flow_map import FlowMap
+from py_wake.examples.data.iea15mw import IEA15MW
+from py_wake.aep_calculator import AEP
+from py_wake import GCLWindFarm
+
+from SALib.sample import saltelli
+from SALib.analyze import sobol
+from SALib.util import read_param_file
+
+# --- 1. Configuration ---
+output_dir = "sobol_sensitivity_images"
+os.makedirs(output_dir, exist_ok=True)
+
+# Wind farm layout (example: 3x3 array)
+n_turbines = 9
+x_turbines = np.array([0, 700, 1400] * 3)  # m
+y_turbines = np.array([0, 0, 0, 700, 700, 700, 1400, 1400, 1400]) # m
+
+# Flow field grid definition
+grid_resolution = 50 # Number of points in x and y
+grid_extent_x = np.array([-500, 2000]) # m, relative to wind farm origin
+grid_extent_y = np.array([-500, 2000]) # m, relative to wind farm origin
+
+# Sobol analysis parameters
+num_sobol_samples = 2**8 # Number of base samples. Total samples = N * (2D + 2)
+                        # For D=4, N=256 -> 256 * (2*4 + 2) = 256 * 10 = 2560 simulations.
+                        # Increase for more accurate results, but takes longer.
+
+# Define uncertain input parameters and their bounds (realistic measurement uncertainties)
+# Bounds are [lower_bound, upper_bound]
+problem = {
+    'num_vars': 4,
+    'names': ['WS', 'WD', 'TI', 'z0'],
+    'bounds': [
+        [8.0, 12.0],  # Wind Speed [m/s] - e.g., +/- 2 m/s around a nominal 10 m/s
+        [-10.0, 10.0], # Wind Direction [deg] - e.g., +/- 10 deg around a nominal direction
+        [0.06, 0.14], # Turbulence Intensity [-] - e.g., +/- 0.04 around a nominal 0.1
+        [0.05, 0.25]  # Roughness Length [m] - e.g., range from open terrain to suburban
+    ]
+}
+
+# Define 'time' scenarios (nominal conditions around which uncertainties are applied)
+# These represent different operational states or environmental conditions.
+time_scenarios = [
+    {"name": "Low Wind, West", "nominal_ws": 8.0, "nominal_wd": 270.0, "nominal_ti": 0.10, "nominal_z0": 0.1},
+    {"name": "Medium Wind, North", "nominal_ws": 10.0, "nominal_wd": 0.0, "nominal_ti": 0.08, "nominal_z0": 0.07},
+    {"name": "High Wind, South-East", "nominal_ws": 12.0, "nominal_wd": 135.0, "nominal_ti": 0.12, "nominal_z0": 0.15},
+]
+
+# --- 2. PyWake Wind Farm Setup ---
+# Use an example turbine (IEA 15 MW reference turbine)
+windTurbines = IEA15MW()
+
+# Use a simple site for demonstration. z0 and TI will be varied per sample.
+# The initial values here will be overridden by the Sobol samples.
+site = Site(p_wd=[1], wd=[0], p_ws=[1], ws=[10],
+            ti=0.1, z0=0.1)
+
+# Choose a wake model (NOJ is fast, Fuga is more advanced)
+wind_farm_model = GCLWindFarm(site, windTurbines, wake_model=NOJ())
+# wind_farm_model = GCLWindFarm(site, windTurbines, wake_model=Fuga(site)) # Fuga is more complex and might require specific setup
+
+# Create the grid for the flow maps
+x_grid = np.linspace(grid_extent_x[0], grid_extent_x[1], grid_resolution)
+y_grid = np.linspace(grid_extent_y[0], grid_extent_y[1], grid_resolution)
+X_grid, Y_grid = np.meshgrid(x_grid, y_grid)
+
+# --- 3. Main Loop for Time Scenarios ---
+for scenario_idx, scenario in enumerate(time_scenarios):
+    print(f"\n--- Processing Scenario: {scenario['name']} ---")
+
+    # Adjust the bounds for WS and WD relative to the nominal scenario values
+    # We want the uncertainty range to be centered around the nominal value for this scenario.
+    # For example, if nominal_ws is 8.0 and original bounds were [8.0, 12.0],
+    # we might want to shift them to [6.0, 10.0] for this scenario.
+    # Let's assume the 'problem' bounds are relative to a central point, or represent the full range.
+    # For simplicity, we'll just shift the *sampled* values later.
+    # A more robust approach would be to define bounds dynamically per scenario.
+    # For this script, we'll keep the `problem` bounds fixed and interpret them as
+    # "variation around the nominal value".
+
+    # Generate Sobol samples for the defined problem
+    # The 'calc_second_order=True' flag ensures S2 indices are calculated, but adds to computation.
+    # For spatial maps, S1 (first-order) and ST (total-order) are usually sufficient and faster.
+    param_values = saltelli.sample(problem, num_sobol_samples, calc_second_order=False)
+
+    # Prepare array to store WS_eff maps for all samples
+    # Shape: (num_samples, grid_resolution_y, grid_resolution_x)
+    all_ws_eff_maps = np.zeros((param_values.shape[0], grid_resolution, grid_resolution))
+
+    print(f"Running {param_values.shape[0]} PyWake simulations for current scenario...")
+    # --- 4. Run PyWake for each Sobol Sample ---
+    for i, params in tqdm(enumerate(param_values), total=param_values.shape[0], desc="PyWake Simulations"):
+        ws_sample, wd_offset_sample, ti_sample, z0_sample = params
+
+        # Apply the sampled offsets to the nominal scenario values
+        current_ws = scenario["nominal_ws"] + (ws_sample - np.mean(problem['bounds'][0]))
+        current_wd = scenario["nominal_wd"] + (wd_offset_sample - np.mean(problem['bounds'][1]))
+        current_ti = ti_sample
+        current_z0 = z0_sample
+
+        # Ensure WD stays within [0, 360)
+        current_wd = current_wd % 360
+
+        # Create a temporary site for the current sample's TI and z0
+        # The WS and WD are passed directly to flow_map
+        temp_site = Site(p_wd=[1], wd=[current_wd], p_ws=[1], ws=[current_ws],
+                         ti=current_ti, z0=current_z0)
+
+        # Run the simulation for the current sample
+        # We need to pass the current_ws and current_wd to flow_map to override site defaults
+        sim_res = wind_farm_model.flow_map(
+            x=x_turbines, y=y_turbines,
+            grid=(X_grid, Y_grid),
+            site=temp_site, # Pass the site with current TI and z0
+            ws=current_ws,  # Pass current WS directly
+            wd=current_wd   # Pass current WD directly
+        )
+
+        # Extract WS_eff from the flow map
+        # WS_eff is the effective wind speed at rotor plane.
+        # It's an xarray DataArray, so we convert it to a numpy array.
+        ws_eff_map = sim_res.WS_eff.squeeze().values
+        all_ws_eff_maps[i] = ws_eff_map
+
+    # --- 5. Perform Sobol Analysis for each Grid Point ---
+    # Initialize arrays to store Sobol indices for S1 and ST
+    s1_map = np.zeros((grid_resolution, grid_resolution))
+    st_map = np.zeros((grid_resolution, grid_resolution))
+
+    print(f"Performing Sobol analysis for {grid_resolution*grid_resolution} grid points...")
+    for i in tqdm(range(grid_resolution), desc="Sobol Analysis (rows)"):
+        for j in range(grid_resolution):
+            # Extract the time series of WS_eff for the current grid point
+            Y = all_ws_eff_maps[:, i, j]
+
+            # Perform Sobol analysis
+            # We explicitly define the problem again, but it's the same.
+            si = sobol.analyze(problem, Y, print_to_console=False, calc_second_order=False)
+
+            s1_map[i, j] = si['S1'][0] # First-order sensitivity index for WS
+            st_map[i, j] = si['ST'][0] # Total-order sensitivity index for WS
+
+            # Note: The 'S1' and 'ST' arrays from SALib are indexed by variable.
+            # Here we are only interested in the sensitivity to the *first* variable (WS_sample)
+            # as a placeholder for the overall sensitivity.
+            # If you want to see S1 for each variable, you'd need to store si['S1'][k] for k=0..num_vars-1
+
+    # --- 6. Visualization and Saving ---
+    fig, axes = plt.subplots(1, 2, figsize=(18, 8))
+    fig.suptitle(f"Sobol Sensitivity of WS_eff for Scenario: {scenario['name']}\n"
+                 f"Nominal WS: {scenario['nominal_ws']:.1f}m/s, WD: {scenario['nominal_wd']:.1f}°", fontsize=16)
+
+    # Plot First-Order Sensitivity (S1)
+    im1 = axes[0].imshow(s1_map, origin='lower', extent=[x_grid.min(), x_grid.max(), y_grid.min(), y_grid.max()],
+                         cmap='viridis', vmin=0, vmax=1) # S1 typically ranges from 0 to 1
+    axes[0].set_title("First-Order Sensitivity (S1) of WS_eff")
+    axes[0].set_xlabel("X-coordinate [m]")
+    axes[0].set_ylabel("Y-coordinate [m]")
+    axes[0].scatter(x_turbines, y_turbines, s=100, c='red', marker='^', label="Turbines", edgecolors='black')
+    fig.colorbar(im1, ax=axes[0], label="Sobol S1 Index")
+    axes[0].legend()
+    axes[0].grid(True, linestyle='--', alpha=0.6)
+
+    # Plot Total-Order Sensitivity (ST)
+    im2 = axes[1].imshow(st_map, origin='lower', extent=[x_grid.min(), x_grid.max(), y_grid.min(), y_grid.max()],
+                         cmap='hot_r', vmin=0, vmax=1) # ST can be > 1 if interactions are strong, but usually 0-1
+    axes[1].set_title("Total-Order Sensitivity (ST) of WS_eff")
+    axes[1].set_xlabel("X-coordinate [m]")
+    axes[1].set_ylabel("Y-coordinate [m]")
+    axes[1].scatter(x_turbines, y_turbines, s=100, c='red', marker='^', label="Turbines", edgecolors='black')
+    fig.colorbar(im2, ax=axes[1], label="Sobol ST Index")
+    axes[1].legend()
+    axes[1].grid(True, linestyle='--', alpha=0.6)
+
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95]) # Adjust layout to prevent title overlap
+    filename = os.path.join(output_dir, f"ws_eff_sobol_sensitivity_{scenario_idx+1}_{scenario['name'].replace(' ', '_')}.png")
+    plt.savefig(filename, dpi=300)
+    plt.close(fig) # Close the figure to free memory
+
+print(f"\nScript finished. Sensitivity images saved to '{output_dir}'")
+```
+
+**How to Run:**
+
+1.  **Install Libraries:**
+    ```bash
+    pip install numpy matplotlib py_wake SALib tqdm xarray
+    ```
+2.  **Save the Script:** Save the code above as a Python file (e.g., `sobol_pywake_flowfield.py`).
+3.  **Run from Terminal:**
+    ```bash
+    python sobol_pywake_flowfield.py
+    ```
+
+**Explanation and Customization:**
+
+*   **`output_dir`**: Folder where the sensitivity images will be saved.
+*   **Wind Farm Layout**: `x_turbines` and `y_turbines` define your turbine positions. Adjust as needed.
+*   **Flow Field Grid**:
+    *   `grid_resolution`: Determines the fidelity of your sensitivity maps. Higher resolution means more grid points, more Sobol analyses, and longer computation time.
+    *   `grid_extent_x`, `grid_extent_y`: Define the `(x, y)` boundaries of the flow field you want to analyze, relative to your turbine layout.
+*   **`num_sobol_samples`**: This is crucial for computational cost. `2**8` (256 base samples) leads to `256 * (2*4 + 2) = 2560` `py_wake` simulations for each scenario. Increase this value (e.g., `2**10` or `2**12`) for more robust Sobol results, but be prepared for longer runtimes.
+*   **`problem` Dictionary**:
+    *   `names`: The names of your uncertain input variables.
+    *   `bounds`: The `[lower, upper]` range for each variable. These define the *uncertainty spread*. The script then centers this spread around the `nominal_ws` and `nominal_wd` for each scenario.
+        *   `WS`: Wind Speed. A typical measurement uncertainty might be +/- 0.5 to 1 m/s.
+        *   `WD`: Wind Direction. A typical uncertainty might be +/- 5 to 10 degrees.
+        *   `TI`: Turbulence Intensity. Can vary significantly.
+        *   `z0`: Roughness Length. Can have a wide range depending on terrain.
+*   **`time_scenarios`**: This list defines different "times" or *nominal operating conditions*. For each scenario, the Sobol analysis is performed, showing how the sensitivity changes depending on the base wind conditions.
+    *   The `nominal_ws` and `nominal_wd` values are the central points around which the `problem['bounds']` for WS and WD are applied.
+    *   The script adjusts the sampled `WS` and `WD` to be relative to the scenario's nominal values, while `TI` and `z0` are directly used from their sampled values.
+*   **`wind_farm_model`**: `GCLWindFarm` is a good general choice. `NOJ` is a fast, simple wake model. `Fuga` is more advanced but can be slower and might require more specific setup for `site` parameters.
+*   **Sobol Indices (S1 and ST):**
+    *   **S1 (First-Order Index)**: Represents the direct contribution of a single input variable to the variance of the output, *without* considering interactions with other variables. A high S1 means that variable alone strongly influences the output.
+    *   **ST (Total-Order Index)**: Represents the total contribution of a single input variable to the output variance, *including* its interactions with other variables. If ST is significantly higher than S1 for a variable, it indicates strong interactions with other uncertain inputs.
+    *   The script currently plots the S1 and ST for the *first* variable in the `problem['names']` (which is `WS`). If you want to see the sensitivity to `WD`, `TI`, or `z0` specifically, you'd need to adjust `si['S1'][0]` to `si['S1'][1]`, `si['S1'][2]`, etc., and plot those separately.
+
+**Considerations and Potential Improvements:**
+
+*   **Computational Cost:** This approach is computationally intensive because a full `py_wake` simulation is run for each Sobol sample, and then Sobol analysis is run for *each grid point*. For large grids or many samples, this can take a long time.
+    *   **Parallelization:** The `py_wake` simulations could be parallelized using `multiprocessing` or `dask`.
+    *   **Reduced Order Models (ROMs):** For very complex scenarios, one might train a surrogate model (e.g., a neural network) on a smaller set of `py_wake` simulations, and then run the Sobol analysis on the much faster surrogate model.
+*   **Interpretation of `problem['bounds']` for `WS` and `WD`**: The current script interprets `problem['bounds']` for `WS` and `WD` as a *range around* the `nominal_ws` and `nominal_wd` of each scenario. For example, if `nominal_ws` is 10 m/s and `problem['bounds'][0]` is `[8.0, 12.0]`, the sampled `WS` values will effectively span `[8.0, 12.0]` around the 10 m/s nominal. You might want to explicitly define `relative_bounds` for `WS` and `WD` if your "measurement uncertainty" is always, say, `+/- 1 m/s` regardless of the nominal wind speed.
+*   **Specific Sensitivity to Each Variable:** The current script simplifies by just showing the S1 and ST for the *first* variable (WS) in the `problem` definition. To get maps for each variable (WS, WD, TI, z0), you'd need to:
+    1.  Store `si['S1']` and `si['ST']` as 3D arrays (e.g., `s1_maps[var_idx, y, x]`).
+    2.  Loop through `var_idx` when plotting to generate a map for each input variable.
+*   **Turbine Locations on Maps:** The turbine locations are marked with triangles. Ensure they are correctly overlaid on your specific grid.
+*   **Colormaps:** `viridis` and `hot_r` are good defaults, but experiment with others (`plasma`, `magma`, `cividis`, `jet`) to find what best highlights your results.

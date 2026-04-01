@@ -1,0 +1,103 @@
+### Diagnosis: What went wrong?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific HDF5 error. It means the file `worker_file` exists on the disk, but it is **empty (0 bytes) or corrupted**.
+
+**The likely sequence of events:**
+1.  **Worker Crash/Kill:** One of your worker processes (likely the last one, 3000/3000) was killed by the operating system or the HPC scheduler (e.g., Slurm) due to an Out-of-Memory (OOM) error or a timeout just as it started writing the file.
+2.  **Partial Write:** The file was "created" by the OS, but the HDF5 library never got to write the header ("signature").
+3.  **Silent Failure:** Your main script assumed that because the worker process finished, the file was valid.
+4.  **The Crash:** When the main script tried to "join" the results by reading that specific worker file, it found a hollow file and crashed.
+
+---
+
+### How to modify the script
+
+To make this robust, we need to implement three things: **Validation** (check before opening), **Atomic Writing** (ensure files are either perfect or non-existent), and **Graceful Error Handling**.
+
+#### 1. Add Validation before Opening
+Instead of crashing the whole merging process, check if the file is a valid HDF5 file first.
+
+```python
+import os
+import h5py
+
+# ... inside your main() or joining loop ...
+
+for worker_file in worker_files:
+    if not os.path.exists(worker_file):
+        print(f"ERROR: Worker file {worker_file} is missing!")
+        continue
+        
+    # Check if the file is actually a valid HDF5 file
+    if not h5py.is_hdf5(worker_file):
+        print(f"ERROR: Worker file {worker_file} is corrupt (invalid signature). Skipping.")
+        # Optionally: raise Exception(f"Critical failure on {worker_file}") 
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... your merging logic ...
+    except Exception as e:
+        print(f"Failed to read {worker_file}: {e}")
+```
+
+#### 2. Implement "Atomic Writes" in the Worker
+Modify the worker function so it writes to a **temporary file** and only renames it to the final filename once it is successfully closed. This ensures that the main script never sees a "half-finished" file.
+
+**In your worker function:**
+```python
+import os
+import tempfile
+
+def worker_task(output_path, ...):
+    temp_path = output_path + ".tmp"
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # ... perform optimization and write data ...
+            f.flush()
+        
+        # Only rename if the write was successful
+        os.replace(temp_path, output_path)
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise e
+```
+
+#### 3. Catch Worker Failures Early
+If you are using `ProcessPoolExecutor` or `multiprocessing.Pool`, ensure you are checking the result of every task.
+
+```python
+# If using ProcessPoolExecutor
+futures = [executor.submit(worker_task, ...) for task in tasks]
+for future in concurrent.futures.as_completed(futures):
+    try:
+        future.result() # This will raise an exception if the worker crashed
+    except Exception as exc:
+        print(f'Generated an exception: {exc}')
+        # Stop the whole thing or log the specific seed that failed
+```
+
+---
+
+### How to recover your missing data right now
+
+Since you have 2999/3000 files, you don't want to restart from scratch. 
+
+1.  **Identify the culprit:** Run this snippet in your terminal or a small script to find the broken file:
+    ```python
+    import h5py
+    import glob
+    for f in glob.glob("path/to/worker_files/*.h5"):
+        if not h5py.is_hdf5(f):
+            print(f"Corrupt file found: {f}")
+    ```
+2.  **Delete the corrupt file.**
+3.  **Modify your `main()` script** to use a `try...except` block (as shown in Step 1) so it finishes merging the 2999 good files into your final master file.
+4.  **Re-run only the missing seed:** Once the merge is done, you only need to figure out which seed/farm type that specific file belonged to and re-run that one manually.
+
+### Summary of the "Clean Stop" Strategy
+To ensure the process stops cleanly if a worker fails:
+1.  **Worker:** Use `os.replace()` to ensure files are atomic.
+2.  **Main:** Use `h5py.is_hdf5()` before attempting to merge.
+3.  **Main:** Wrap the merge loop in a `try...except` block that logs the specific `seed` and `farm_type` that failed, so you don't have to guess which one of the 3000 broke.

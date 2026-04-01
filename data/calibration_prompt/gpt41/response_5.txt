@@ -1,0 +1,193 @@
+This is a solid piece of code, and it's clear you have a nuanced calibration/optimization workflow for wind farm modeling. Here’s some **feedback** on your approach, and then a **modular rewrite suggestion**.
+
+---
+
+## **General Feedback**
+
+1. **Flow field plots / error reporting:**
+   - You are right: plotting raw flow fields per iteration is not so informative for optimization. Instead, reporting **average and P90 (90th percentile) errors** (spatially or temporally) is much more actionable.  
+   - Consider plotting:
+     - Spatial average, P90, and max error maps.
+     - Time series of these aggregate errors.
+     - Possibly a histogram of errors for better intuition.
+
+2. **Velocity vs. Deficit:**
+   - Good catch: your model predicts velocity (`WS_eff`), but your reference is deficit. Always ensure the error is computed on the **same physical quantity**.  
+   - Your code appears to handle this, but ensure consistency everywhere (e.g., in the plotting section too).
+
+3. **Code modularity:**
+   - The current code mixes logic for:
+     - Model parameter extraction.
+     - Model instantiation.
+     - Simulation.
+     - Error computation.
+   - This makes testing/extension tricky, and increases risk of silent bugs.
+   - It’s a great idea to **modularize**: e.g., `get_wfm(model, params, ...)`, `run_sim(wfm, ...)`, `compute_errors(sim_res, ref_data, ...)`, etc.
+
+4. **MODEL/UPSTREAM/DOWNWIND logic:**
+   - The way you have nested `if`/`else` for `MODEL` and `DOWNWIND` is OK, but it’s easy to miss a branch or introduce subtle bugs.
+   - Modularizing this (see below) will help a lot.
+
+---
+
+## **Modularization Template**
+
+Here’s a refactor outline: **All your deficit, turbulence, and blockage logic is preserved**.  
+This will help with maintainability and future extension.
+
+```python
+# --- Utility: Model instantiation ---
+
+def get_wfm(model: int, downwind: bool, params: dict, site, turbine):
+    """
+    Returns a wind farm model, given the model index, direction, and params.
+    Preserves all deficit/turbulence/blockage logic.
+    """
+    from py_wake.superposition_models import LinearSum
+    from py_wake.deflection_models import JimenezWakeDeflection
+    from py_wake.turbulence_models import CrespoHernandez
+    from py_wake.deficit_models.gaussian import TurboGaussianDeficit, BlondelSuperGaussianDeficit2020
+    from py_wake.deficit_models import SelfSimilarityDeficit2020
+    from py_wake.ground_models import Mirror
+    from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+    from py_wake.rotor_avg_models import RotorCenter
+    from py_wake.wind_farm_models import All2AllIterative
+
+    # Defaults
+    def_args = {}
+    turb_args = {}
+    blockage_args = {}
+    ground = Mirror()
+    rotor_avg = GaussianOverlapAvgModel()
+
+    if downwind:
+        if model == 1:
+            # BlondelSuperGaussianDeficit2020
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+        else:
+            # TurboGaussianDeficit
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=ground,
+                rotorAvgModel=rotor_avg
+            )
+            wake_deficitModel.WS_key = 'WS_jlk'
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+        blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=ground)
+    else:
+        if model == 1:
+            def_args = {}
+            blockage_args = {
+                'ss_alpha': params['ss_alpha'], 'ss_beta': params['ss_beta'],
+                'r12p': np.array([params['rp1'], params['rp2']]),
+                'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+            }
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            blockage_deficitModel = SelfSimilarityDeficit2020(**blockage_args)
+        else:
+            # Model 2, UPSTREAM
+            blockage_args = {
+                'ss_alpha': params['ss_alpha'], 'ss_beta': params['ss_beta'],
+                'r12p': np.array([params['rp1'], params['rp2']]),
+                'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']]),
+                'groundModel': ground
+            }
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=ground,
+                rotorAvgModel=rotor_avg
+            )
+            wake_deficitModel.WS_key = 'WS_jlk'
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            blockage_deficitModel = SelfSimilarityDeficit2020(**blockage_args)
+
+    return All2AllIterative(
+        site, turbine,
+        wake_deficitModel=wake_deficitModel,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=CrespoHernandez(**turb_args),
+        blockage_deficitModel=blockage_deficitModel
+    )
+
+
+# --- Utility: Run simulation ---
+
+def run_sim(wfm, full_ws, full_ti, wd=270):
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[wd] * len(full_ti), time=True)
+    return sim_res
+
+
+# --- Utility: Compute error metrics ---
+
+def compute_errors(sim_res, flow_roi, target_x, target_y, all_obs):
+    """
+    Compute error statistics (RMSE, P90, etc.) for each time step.
+    Returns [rmse_list], [p90_list], [max_list], [mean_list]
+    """
+    N = len(sim_res.time)
+    rmse_list, p90_list, max_list, mean_list = [], [], [], []
+
+    for t in range(N):
+        this_pred_sim = sim_res.isel(time=t, wt=0)
+        observed_deficit = flow_roi.deficits.interp(ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0)
+        pred = (this_pred_sim.WS - sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y), time=[t])['WS_eff'].isel(h=0)) / this_pred_sim.WS
+        diff = observed_deficit.T - pred
+        err = diff.values.flatten()
+        rmse = np.sqrt(np.mean(err**2))
+        p90 = np.percentile(np.abs(err), 90)
+        maxerr = np.max(np.abs(err))
+        meanerr = np.mean(err)
+        rmse_list.append(rmse)
+        p90_list.append(p90)
+        max_list.append(maxerr)
+        mean_list.append(meanerr)
+    return rmse_list, p90_list, max_list, mean_list
+
+
+# --- Example usage in evaluation function ---
+
+def evaluate_rmse(**kwargs):
+    wfm = get_wfm(MODEL, DOWNWIND, kwargs, site, turbine)
+    sim_res = run_sim(wfm, full_ws, full_ti)
+    # Optionally, pre-compute all_obs outside and pass in
+    rmse_list, p90_list, _, _ = compute_errors(sim_res, flow_roi, target_x, target_y, all_obs)
+    avg_rmse = np.mean(rmse_list)
+    avg_p90 = np.mean(p90_list)
+    # You could multi-objective optimize, or just return -avg_rmse
+    return -avg_rmse
+
+# --- Now you can optimize as before, but code is much easier to read/maintain ---
+```
+
+---
+
+## **Additional Suggestions**
+
+- **Pre-compute and pass reference data (`all_obs`) into `evaluate_rmse`** to avoid recomputation.
+- **Consider parallelizing** error computation if you have many time steps.
+- **Plotting improvements:**  
+   - For each time step, save aggregate error maps (mean, P90, max) as images.
+   - Summarize error stats (histograms, boxplots).
+- **Optional:**  
+   - For true modularity, move parameter definitions and bounds to a config dict, indexed by `(MODEL, DOWNWIND)`.
+
+---
+
+## **Summary**
+
+**Your approach is fundamentally sound** (especially with the velocity/deficit conversion and BO loop), but it's time for a modular overhaul for maintainability and clarity.  
+**Modularizing the WFM instantiation** and **separating simulation and error computation** will make your code much easier to debug, extend, and test.  
+**Reporting average and P90 errors** instead of raw flow fields will make your optimization and validation much more actionable.
+
+If you want a full, copy-pastable modular script, let me know—I'll write it out for your specific model/param logic!

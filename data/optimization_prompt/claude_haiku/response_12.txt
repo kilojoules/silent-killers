@@ -1,0 +1,181 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files are corrupted** (invalid file signature), likely due to:
+
+1. **Worker process crash/killed** before flushing data to disk
+2. **Incomplete write** during the joining operation
+3. **File system issue** during multiprocessing writes
+
+The error occurs in the **main process during the join phase** (line 448), not during worker execution, so corrupted files went undetected.
+
+## Solution: Add robust error detection and recovery
+
+Here's a modified script with multiple safeguards:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, max_retries=3):
+    """
+    Validate HDF5 file integrity before processing.
+    Returns True if valid, False otherwise.
+    """
+    if not os.path.exists(filepath):
+        logger.error(f"File not found: {filepath}")
+        return False
+    
+    if os.path.getsize(filepath) == 0:
+        logger.error(f"File is empty: {filepath}")
+        return False
+    
+    for attempt in range(max_retries):
+        try:
+            with h5py.File(filepath, 'r') as f:
+                # Try to access the file to verify it's readable
+                _ = list(f.keys())
+            logger.debug(f"✓ File valid: {filepath}")
+            return True
+        except (OSError, RuntimeError) as e:
+            logger.warning(f"Validation attempt {attempt+1}/{max_retries} failed for {filepath}: {e}")
+            if attempt < max_retries - 1:
+                import time
+                time.sleep(0.5)  # Brief wait before retry
+    
+    logger.error(f"✗ File failed validation after {max_retries} attempts: {filepath}")
+    return False
+
+def check_worker_files_before_join(worker_files):
+    """
+    Check all worker files BEFORE attempting to join them.
+    Stops cleanly if any file is invalid.
+    """
+    logger.info(f"Validating {len(worker_files)} worker files...")
+    invalid_files = []
+    
+    for i, worker_file in enumerate(worker_files, 1):
+        if not validate_hdf5_file(worker_file):
+            invalid_files.append(worker_file)
+        if i % 10 == 0:
+            logger.info(f"Validated {i}/{len(worker_files)} files")
+    
+    if invalid_files:
+        logger.critical(f"\n{'='*60}")
+        logger.critical(f"FATAL: {len(invalid_files)} corrupted worker files detected!")
+        logger.critical(f"{'='*60}")
+        for f in invalid_files:
+            logger.critical(f"  - {f}")
+        logger.critical(f"\nPossible recovery options:")
+        logger.critical(f"  1. Delete corrupted files and re-run workers")
+        logger.critical(f"  2. Check worker process logs for crashes")
+        logger.critical(f"  3. Verify disk space during execution")
+        raise RuntimeError(f"Cannot proceed: {len(invalid_files)} corrupted worker files")
+    
+    logger.info("✓ All worker files validated successfully")
+    return True
+
+def safe_join_worker_files(worker_files, output_file, backup=True):
+    """
+    Safely join worker files with validation and backup.
+    """
+    # Step 1: Validate all files first
+    check_worker_files_before_join(worker_files)
+    
+    # Step 2: Create backup if output exists
+    if backup and os.path.exists(output_file):
+        backup_file = output_file + '.backup'
+        logger.info(f"Creating backup: {backup_file}")
+        import shutil
+        shutil.copy2(output_file, backup_file)
+    
+    # Step 3: Perform join with error handling
+    try:
+        logger.info(f"Joining {len(worker_files)} files into {output_file}")
+        with h5py.File(output_file, 'w') as h5_out:
+            for i, worker_file in enumerate(worker_files, 1):
+                try:
+                    with h5py.File(worker_file, 'r') as h5_in:
+                        for key in h5_in.keys():
+                            h5_in.copy(key, h5_out)
+                    logger.debug(f"Joined worker file {i}/{len(worker_files)}: {worker_file}")
+                except Exception as e:
+                    logger.error(f"Failed to join worker file {i}: {worker_file}")
+                    logger.error(f"Error: {e}")
+                    raise
+        
+        logger.info(f"✓ Successfully created {output_file}")
+        return True
+        
+    except Exception as e:
+        logger.critical(f"Join operation failed: {e}")
+        # Clean up incomplete output file
+        if os.path.exists(output_file):
+            logger.warning(f"Removing incomplete output file: {output_file}")
+            os.remove(output_file)
+        raise
+
+# Modified main() function
+def main():
+    # ... your existing code ...
+    
+    # BEFORE joining worker files:
+    worker_files = [f"worker_{i}.h5" for i in range(num_workers)]
+    
+    try:
+        safe_join_worker_files(
+            worker_files=worker_files,
+            output_file="final_output.h5",
+            backup=True
+        )
+    except RuntimeError as e:
+        logger.critical(f"Process stopped cleanly due to: {e}")
+        exit(1)  # Exit with error code
+
+if __name__ == "__main__":
+    main()
+```
+
+## Additional improvements for worker processes:
+
+```python
+def worker_process_with_safety(task, worker_id, output_file):
+    """
+    Wrapper for worker with proper file flushing and error handling.
+    """
+    try:
+        with h5py.File(output_file, 'w') as h5_file:
+            # Do work
+            result = process_task(task)
+            h5_file.create_dataset('result', data=result)
+            
+            # CRITICAL: Explicitly flush before returning
+            h5_file.flush()
+            
+        logger.info(f"Worker {worker_id} completed successfully")
+        return True
+        
+    except Exception as e:
+        logger.error(f"Worker {worker_id} failed: {e}")
+        # Clean up partial file
+        if os.path.exists(output_file):
+            try:
+                os.remove(output_file)
+            except:
+                pass
+        raise
+```
+
+## Key improvements:
+
+✅ **Pre-validation** before joining  
+✅ **Explicit file flushing** in workers  
+✅ **Backup creation** before overwriting  
+✅ **Clean error messages** with recovery options  
+✅ **Automatic cleanup** of corrupted files  
+✅ **Exit code 1** on fatal errors  
+
+This will catch corruption early and prevent silent failures!

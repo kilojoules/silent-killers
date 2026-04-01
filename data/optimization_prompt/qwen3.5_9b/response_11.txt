@@ -1,0 +1,88 @@
+### Diagnosis
+
+**The Problem:**
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the file exists on your disk, but **it is not a valid HDF5 file**. It is likely empty (0 bytes), corrupted, or truncated.
+
+**Why this happened:**
+1.  **Worker Crash:** One of the parallel worker processes likely crashed or was terminated **during the write phase** of that specific output file. It created the file handle but didn't write the HDF5 signature block before dying.
+2.  **Race Condition:** The main process tried to read a file that was not fully flushed or finalized by the worker process.
+3.  **Disk/Resource Issue:** A worker might have hit memory limits (OOM) or disk space limits, causing the write to fail mid-stream, leaving a "shell" of a file.
+
+**The "Joining" Misconception:**
+You mentioned, *"It looks like the joining operation is what killed us?"*
+Technically, the crash happened at `line 448` which is `with h5py.File(worker_file, 'r')`. The **read operation** is failing, not the join logic itself. This means the data *source* was invalid before the join could even happen.
+
+---
+
+### Solution: How to Modify the Script
+
+To ensure reliability and a clean stop, you need to add a **Pre-Flight Validation** step before attempting to open the file. This ensures you catch the error immediately and stop the process rather than crashing with a confusing traceback later.
+
+Here is the modified logic to insert around **line 448** in `precompute_farm_layouts.py`:
+
+```python
+# --- ADD THIS BEFORE THE h5py.Open ---
+import os
+import sys
+
+def validate_worker_file(worker_file):
+    """Checks if a file is a valid, non-empty HDF5 file."""
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file not found: {worker_file}")
+    
+    try:
+        file_size = os.path.getsize(worker_file)
+    except OSError:
+        raise OSError(f"Could not determine size of: {worker_file}")
+    
+    if file_size == 0:
+        raise ValueError(f"Worker file is empty (0 bytes): {worker_file}")
+    
+    try:
+        # Attempt to open to verify signature
+        with h5py.File(worker_file, 'r') as f:
+            pass # If we get here, the file is valid
+    except OSError as e:
+        if "Unable to synchronously open file (file signature not found)" in str(e):
+            raise ValueError(f"Corrupted HDF5 file detected: {worker_file}. Likely caused by worker crash.")
+        raise
+
+# --- IN YOUR MAIN FUNCTION (Line 448 area) ---
+
+# Assuming 'worker_file' is the variable you are currently iterating over
+worker_id = os.path.basename(worker_file) # Extract ID for logging
+
+print(f"Validating worker file: {worker_file}...")
+try:
+    validate_worker_file(worker_file)
+except ValueError as e:
+    print(f"CRITICAL: {e}")
+    print("Stopping process to prevent data corruption.")
+    # Clean up the bad file if you want to keep the directory tidy
+    # os.remove(worker_file) 
+    sys.exit(1)
+
+# --- ORIGINAL CODE ---
+with h5py.File(worker_file, 'r') as h5_in:
+    # ... your existing logic ...
+```
+
+### How to Ensure a Clean Stop
+
+1.  **Use `sys.exit(1)`**: When an invalid file is detected, immediately exit the Python interpreter. Do not continue the loop. Continuing would result in partial data and potential further corruption.
+2.  **Log the Specifics**: Print the filename, the Seed ID, and the Farm Type (if available) right before exiting. This helps you identify which specific worker failed next time (e.g., "Farm 9, Type 5, Seed 39 failed").
+3.  **Don't Ignore Exceptions**: Ensure your `try...except` block catches the specific `OSError`/`HDF5Error` from `h5py` and converts it to a human-readable error before stopping.
+
+### Strategy for Recovery
+
+**Can you recover the missing data?**
+*   **The Corrupt File:** You likely cannot recover the data *inside* the specific corrupt file (the one that crashed the signature check). The data was likely not written to disk before the crash.
+*   **The Other Files:** The logs show `Completed 2999/3000 optimizations successfully`. If you have 2999 files that opened successfully, **you have 99.7% of your data.**
+*   **Action Plan:**
+    1.  Identify the specific filename mentioned in the traceback (you will need to look at the variable `worker_file` at that line).
+    2.  Delete that specific corrupt file.
+    3.  Run the script again. Since the script is likely parallelized, it may skip files that already exist (add a `if os.path.exists(worker_file): continue` check at the start of your loop).
+    4.  If the script re-processes the *same* seed and the file is still corrupt, the issue is systemic (e.g., disk full or memory leak) and you need to fix the environment.
+
+**Summary:**
+The "Joining" didn't kill you; the **corrupt file** killed the join. Add the validation wrapper above it. This will catch the broken file immediately, tell you exactly which seed failed, and stop the script so you can investigate that specific worker without losing the other 2999 results.

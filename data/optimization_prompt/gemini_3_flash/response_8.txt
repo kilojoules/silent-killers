@@ -1,0 +1,96 @@
+### Diagnosis: What went wrong?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific HDF5 error. It means `h5py` found the file on disk, but the **HDF5 header (the "signature") is missing or corrupted.**
+
+**The likely cause:**
+1.  **Worker Crash:** One of your worker processes (specifically the one handling the 3000th layout or a late-stage seed) crashed, was killed by an OOM (Out of Memory) killer, or hit a disk quota limit *while* it was creating its individual worker file.
+2.  **Partial Write:** The file was created on the file system, but the process terminated before `h5py` could flush the metadata and close the file properly.
+3.  **The "Joining" Failure:** Your main script assumes that if a worker process finishes, its file is valid. When it tried to open the 3000th file to merge it into the master database, it found a 0-byte or corrupted file and crashed the entire master process.
+
+---
+
+### How to modify the script for reliability
+
+To ensure this doesn't happen again (or is caught gracefully), you should implement three layers of protection: **Validation**, **Atomic Writes**, and **Robust Merging**.
+
+#### 1. Add File Validation (The "Quick Fix")
+Before attempting to open a worker file for reading, check if it is actually a valid HDF5 file.
+
+```python
+import h5py
+import os
+
+# Inside your main() merging loop:
+if not os.path.exists(worker_file):
+    print(f"ERROR: Worker file {worker_file} is missing!")
+    continue 
+
+if not h5py.is_hdf5(worker_file):
+    print(f"ERROR: Worker file {worker_file} is corrupted (invalid signature).")
+    # Handle the error: either skip, or stop the process cleanly
+    raise RuntimeError(f"Fatal error: {worker_file} is invalid. Process stopped to prevent data loss.")
+```
+
+#### 2. Use "Atomic" Writes in Workers
+Modify the worker function so it writes to a temporary file first and renames it only upon successful completion. This ensures that the merger **never** sees a half-finished file.
+
+```python
+# Inside your worker function:
+temp_filename = f"{worker_file}.tmp"
+try:
+    with h5py.File(temp_filename, 'w') as f:
+        # ... perform optimization and save data ...
+        f.flush()
+    
+    # Only rename to the final filename if the 'with' block finishes successfully
+    os.rename(temp_filename, worker_file)
+except Exception as e:
+    if os.path.exists(temp_filename):
+        os.remove(temp_filename)
+    print(f"Worker failed: {e}")
+```
+
+#### 3. Robust Merging Loop
+Modify your `main()` function to wrap the file-joining logic in a `try-except` block to prevent one bad file from killing a 9-hour run.
+
+```python
+# Modified merging logic in main()
+successful_merges = 0
+failed_files = []
+
+for worker_file in worker_files:
+    try:
+        if not h5py.is_hdf5(worker_file):
+            raise OSError("Invalid HDF5 signature")
+
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... existing merge logic ...
+            successful_merges += 1
+            
+    except (OSError, KeyError, Exception) as e:
+        print(f"CRITICAL: Failed to merge {worker_file}. Error: {e}")
+        failed_files.append(worker_file)
+        # If you want to stop immediately:
+        # sys.exit(1) 
+
+print(f"Successfully merged {successful_merges} files.")
+if failed_files:
+    print(f"The following files were invalid and skipped: {failed_files}")
+```
+
+---
+
+### Recovery: Can we get the missing data?
+
+Since the error was "file signature not found," the specific file mentioned in the Traceback is likely **unrecoverable** (it’s likely empty or contains garbage). 
+
+**However, you can recover the other 2999 results:**
+
+1.  **Identify the culprit:** Look at the file path that caused the crash (the one `main` was trying to open when it died).
+2.  **Check file size:** Run `ls -lh` on that file. It is likely 0 bytes.
+3.  **Delete the bad file:** Move or delete that specific corrupted `.h5` file.
+4.  **Re-run the merger:** If your script is designed to "resume" or if you can run just the merging portion of the script, it should now skip the missing file and successfully combine the 2999 valid ones.
+5.  **Re-run only the missing seed:** Once you identify which seed/farm failed (based on the filename), you can manually re-run just that one task rather than the whole 9-hour batch.
+
+### Recommendation for long runs
+Since your process takes **9+ hours**, you should implement a **checkpoint system**. Instead of waiting until the very end to merge 3000 files, merge them in batches of 100, or have the workers write directly to a common database using HDF5 "Single Writer Multiple Reader" (SWMR) mode or a proper SQL database.

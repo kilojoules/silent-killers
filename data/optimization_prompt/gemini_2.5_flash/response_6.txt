@@ -1,0 +1,269 @@
+Okay, let's break down this issue and how to fix it.
+
+## Diagnosis
+
+The core of the problem is this:
+`OSError: Unable to synchronously open file (file signature not found)`
+
+This error, specifically from the `h5py` library when trying to open a file, means that the file it's attempting to read is **not a valid HDF5 file**. An HDF5 file has a specific "signature" (a sequence of bytes at the beginning of the file) that `h5py` checks to confirm it's a legitimate HDF5 file. If that signature is missing or corrupted, `h5py` cannot open it.
+
+**Putting together the clues:**
+
+1.  **`INFO:main:Completed 2999/3000 optimizations successfully`**: This is the most crucial piece of information. It tells us that out of 3000 tasks (presumably run by multiprocessing workers), **one** task did *not* complete successfully in a way that produced a valid output file.
+2.  **Traceback points to `with h5py.File(worker_file, 'r') as h5_in:`**: This line is in your `main` function, and it's trying to *read* a `worker_file`. This confirms your suspicion that the "joining operation" (i.e., collecting and processing results from individual worker files) is where the failure occurs.
+3.  **The repeating `130 possible points...` lines**: These are likely `print` statements coming from your worker processes, indicating they are performing their calculations. The fact that they appear before the error means many workers *did* finish their computation.
+4.  **Multiprocessing context (`INFO:mp_main`)**: Your script is using multiprocessing, where individual "worker" processes perform optimizations and likely write their results to separate files (`worker_file`). The main process then collects these.
+
+**Conclusion:**
+
+One of your worker processes failed *after* it started its task but *before* it could successfully write a complete and valid HDF5 file. This could happen for several reasons:
+
+*   **Unhandled Exception in Worker:** The worker encountered an error (e.g., division by zero, out of memory, invalid input, a bug in its optimization logic) that was not caught, causing the process to terminate prematurely.
+*   **Resource Exhaustion:** The worker might have run out of memory or other system resources, leading to a crash.
+*   **External Termination:** The worker process could have been killed by the operating system (e.g., `OOM killer`) or another external signal.
+*   **Partial Write:** The worker might have started writing the HDF5 file but crashed before completing it, leaving behind an empty, truncated, or corrupted file.
+
+When the main process tries to open this specific `worker_file`, `h5py` correctly identifies it as not being an HDF5 file and raises the `OSError`.
+
+## How to Modify the Script for Reliable Detection and Clean Stops
+
+The goal is to make your worker processes more robust and your main process more resilient and informative when errors occur.
+
+Here's a strategy with code modifications:
+
+### 1. Robust Worker Function
+
+Each worker should handle its own errors, clean up its intermediate files, and signal failure to the main process.
+
+```python
+import h5py
+import os
+import sys
+import logging
+# Assume you have a logger configured in your script
+logger = logging.getLogger(__name__)
+
+# This is your existing worker function, let's call it `optimize_and_save_layout`
+# It takes parameters like farm_id, type_id, seed, and the path where it should save its result.
+def optimize_and_save_layout(farm_id, type_id, seed, output_file_path):
+    """
+    Performs the optimization for a single layout and saves the result to an HDF5 file.
+    Returns a success message or raises an exception on failure.
+    """
+    try:
+        # --- Your existing optimization logic goes here ---
+        # Example:
+        # result_data = perform_complex_optimization(farm_id, type_id, seed)
+        # if not result_data: # Example of a logical failure check
+        #     raise ValueError("Optimization returned no valid data.")
+
+        # Simulate some work
+        import time
+        time.sleep(0.1)
+        # Simulate a controlled failure for demonstration (uncomment to test)
+        # if farm_id == 9 and type_id == 5 and seed == 39: # Example target for failure
+        #     raise RuntimeError(f"Simulated error for farm {farm_id}, type {type_id}, seed {seed}")
+
+        # --- End of your existing optimization logic ---
+
+        # Ensure the directory exists
+        os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
+
+        # Write results to HDF5
+        with h5py.File(output_file_path, 'w') as h5_out:
+            h5_out.attrs['farm_id'] = farm_id
+            h5_out.attrs['type_id'] = type_id
+            h5_out.attrs['seed'] = seed
+            h5_out.create_dataset('some_result', data=[130, 50, 2.6, 80]) # Example data
+            h5_out.attrs['status'] = 'SUCCESS' # Mark as successful
+            logger.info(f"Successfully optimized farm {farm_id}, type {type_id}, seed {seed}")
+            # If your worker prints the "130 possible points..." message, put it here:
+            # print(f"130 possible points, 50 wt, 2.6 points pr wt, 80(62%) unused points for {farm_id}-{type_id}-{seed}")
+
+        return f"SUCCESS: farm {farm_id}, type {type_id}, seed {seed}"
+
+    except Exception as e:
+        # Log the error within the worker process
+        logger.error(f"ERROR in worker for farm {farm_id}, type {type_id}, seed {seed}: {e}", exc_info=True)
+
+        # Crucially: Clean up any potentially incomplete/corrupted file
+        if os.path.exists(output_file_path):
+            try:
+                os.remove(output_file_path)
+                logger.warning(f"Removed incomplete output file: {output_file_path}")
+            except OSError as rm_e:
+                logger.error(f"Could not remove incomplete file {output_file_path}: {rm_e}")
+
+        # Re-raise the exception. Multiprocessing will re-raise it in the main process
+        # when the result is collected (e.g., from pool.map or pool.imap_unordered).
+        raise
+
+```
+
+### 2. Main Process Error Handling and Aggregation
+
+The main process needs to:
+*   Catch exceptions re-raised from workers.
+*   Identify which file failed during aggregation.
+*   Stop the entire process cleanly (`sys.exit(1)`) if a critical error occurs.
+
+```python
+import multiprocessing
+import h5py
+import os
+import sys
+import logging
+from tqdm import tqdm # Assuming you're using tqdm for progress bars
+
+# Configure logging at the start of your script
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+                    handlers=[logging.StreamHandler(sys.stdout)])
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO) # Set default level for this logger
+
+# This is your existing main function
+def main():
+    # Define tasks (e.g., list of (farm_id, type_id, seed, output_path) tuples)
+    tasks = []
+    output_dir = "worker_outputs"
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    # Example: Create 3000 tasks
+    total_tasks = 3000
+    for i in range(total_tasks):
+        farm_id = i // 100 + 1 # Example logic
+        type_id = (i % 100) // 10 + 1
+        seed = i % 10 + 1
+        output_file_path = os.path.join(output_dir, f"farm_{farm_id}_type_{type_id}_seed_{seed}.h5")
+        tasks.append((farm_id, type_id, seed, output_file_path))
+
+    # --- Step 1: Run worker processes ---
+    logger.info(f"Starting {len(tasks)} optimization tasks with {multiprocessing.cpu_count()} workers.")
+    failed_worker_tasks = []
+    pool_results = [] # To store results from the pool
+
+    try:
+        with multiprocessing.Pool(processes=multiprocessing.cpu_count()) as pool:
+            # Using imap_unordered to get results as they complete,
+            # and exceptions raised by workers will be re-raised here.
+            for i, result in enumerate(tqdm(pool.imap_unordered(
+                lambda args: optimize_and_save_layout(*args), tasks),
+                total=len(tasks), desc="Optimizing layouts")):
+                pool_results.append(result) # Store successful results
+                # If an exception was raised by a worker, it would break this loop
+                # and be caught by the outer try-except block.
+
+    except Exception as e:
+        logger.critical(f"A worker process failed during optimization. Stopping all workers. Error: {e}", exc_info=True)
+        # The pool will be terminated by the 'with' statement exiting
+        sys.exit(1) # Exit cleanly with an error status
+
+    logger.info(f"All worker tasks submitted and processed (or an error occurred and was caught).")
+
+
+    # --- Step 2: Aggregate results from worker files ---
+    worker_files = [task[3] for task in tasks] # Get all expected file paths
+    successful_optimizations_count = 0
+    final_output_h5 = "aggregated_results.h5"
+
+    try:
+        with h5py.File(final_output_h5, 'w') as h5_out_final:
+            for i, worker_file in enumerate(tqdm(worker_files, desc="Aggregating results")):
+                if not os.path.exists(worker_file):
+                    logger.warning(f"Worker file '{worker_file}' does not exist. Skipping.")
+                    failed_worker_tasks.append(worker_file)
+                    continue # Skip to the next file
+
+                try:
+                    with h5py.File(worker_file, 'r') as h5_in:
+                        # Optional: Check status attribute if you added one in the worker
+                        if 'status' in h5_in.attrs and h5_in.attrs['status'] == 'SUCCESS':
+                            # --- Your aggregation logic here ---
+                            # Example: Copy dataset
+                            farm_id = h5_in.attrs['farm_id']
+                            type_id = h5_in.attrs['type_id']
+                            seed = h5_in.attrs['seed']
+                            group_name = f"farm_{farm_id}/type_{type_id}/seed_{seed}"
+                            h5_out_final.create_group(group_name)
+                            h5_out_final[group_name].attrs.update(h5_in.attrs)
+                            for key in h5_in.keys():
+                                h5_in.copy(key, h5_out_final[group_name])
+                            # --- End of aggregation logic ---
+                            successful_optimizations_count += 1
+                        else:
+                            logger.error(f"Worker file '{worker_file}' exists but reported non-SUCCESS status. Skipping.")
+                            failed_worker_tasks.append(worker_file)
+
+                except OSError as e:
+                    # This is the exact error you encountered!
+                    logger.error(f"Failed to open worker file '{worker_file}' for aggregation: {e}")
+                    logger.error(f"This file is likely corrupted or incomplete. Stopping the entire aggregation process.")
+                    failed_worker_tasks.append(worker_file)
+                    # Clean up the partially created final output file
+                    if os.path.exists(final_output_h5):
+                        try:
+                            os.remove(final_output_h5)
+                            logger.warning(f"Removed incomplete aggregated results file: {final_output_h5}")
+                        except OSError as rm_e:
+                            logger.error(f"Could not remove incomplete aggregated file {final_output_h5}: {rm_e}")
+                    sys.exit(1) # Stop cleanly with an error code
+                except Exception as e:
+                    logger.error(f"An unexpected error occurred while processing '{worker_file}': {e}", exc_info=True)
+                    failed_worker_tasks.append(worker_file)
+                    sys.exit(1) # Stop cleanly with an error code
+
+        logger.info(f"Completed {successful_optimizations_count}/{len(worker_files)} optimizations successfully.")
+        if failed_worker_tasks:
+            logger.warning(f"The following {len(failed_worker_tasks)} worker tasks failed or produced invalid files:")
+            for f in failed_worker_tasks:
+                logger.warning(f"  - {f}")
+            sys.exit(1) # Exit with error if some tasks failed to aggregate
+        else:
+            logger.info("All worker files aggregated successfully.")
+
+    except Exception as e:
+        logger.critical(f"A critical error occurred during the overall aggregation process: {e}", exc_info=True)
+        if os.path.exists(final_output_h5):
+            try:
+                os.remove(final_output_h5)
+                logger.warning(f"Removed incomplete aggregated results file: {final_output_h5}")
+            except OSError as rm_e:
+                logger.error(f"Could not remove incomplete aggregated file {final_output_h5}: {rm_e}")
+        sys.exit(1) # Exit with error code
+
+if __name__ == '__main__':
+    main()
+```
+
+### Explanation of Modifications:
+
+1.  **`optimize_and_save_layout` (Worker Function):**
+    *   **`try...except Exception as e` block:** This wraps the entire worker logic. Any error within the worker will be caught.
+    *   **`logger.error(...)`**: Logs the specific error, including the `farm_id`, `type_id`, and `seed` that caused the problem. This is critical for debugging and re-running failed tasks.
+    *   **`os.remove(output_file_path)`**: **Crucially**, if an error occurs, any partially written or invalid output file is *deleted*. This prevents the main process from trying to read garbage later.
+    *   **`raise`**: The exception is re-raised. When using `multiprocessing.Pool`, exceptions from worker processes are automatically re-raised in the main process when their results are retrieved.
+    *   **`h5_out.attrs['status'] = 'SUCCESS'` (Optional but Recommended)**: Adding a simple attribute to the HDF5 file upon successful completion makes it easy for the main process to quickly verify if a file is not just readable, but also logically complete.
+
+2.  **`main` (Main Process Function):**
+    *   **`multiprocessing.Pool` with `imap_unordered`**: This is a good way to manage tasks. `imap_unordered` allows results to be processed as they become available, and importantly, it will re-raise exceptions that occurred in the worker processes.
+    *   **Outer `try...except` block around pool execution**: Catches any exceptions re-raised from the worker pool. If a worker fails, the entire main process will stop immediately and cleanly with a `sys.exit(1)`.
+    *   **`tqdm` progress bars**: Maintained for good UX.
+    *   **Aggregation Loop (`for i, worker_file in enumerate(tqdm(worker_files, desc="Aggregating results"))`)**:
+        *   **`if not os.path.exists(worker_file)`**: Checks if the file even exists. If a worker crashed very early or failed to create the file, it won't be there.
+        *   **Inner `try...except OSError as e` block**: This specifically targets the `OSError` (like "file signature not found"). When caught:
+            *   It logs a clear, actionable error message, including the *name of the problematic file*.
+            *   It adds the file to `failed_worker_tasks`.
+            *   **`sys.exit(1)`**: This is how you stop the entire process *cleanly* (i.e., with a non-zero exit code indicating failure) and immediately. This prevents further futile processing of potentially thousands of files if one bad apple breaks the aggregation.
+            *   **Cleanup `final_output_h5`**: If the aggregation fails midway, the partially written `aggregated_results.h5` is removed to prevent future confusion.
+        *   **Inner `try...except Exception as e` (general catch)**: Catches any *other* unexpected errors during the aggregation of a specific file.
+    *   **Final `INFO` and `WARNING` messages**: Provides a summary of successful and failed tasks.
+    *   **`sys.exit(1)` on any remaining failures**: Ensures the script exits with an error code if not all tasks could be successfully aggregated, even if no critical `OSError` was hit during aggregation.
+
+### How this addresses your concerns:
+
+*   **Detects reliably:** The worker function's `try...except` and re-raise, combined with the main process's `try...except OSError` during aggregation, will catch any issues leading to an invalid HDF5 file.
+*   **Stops cleanly:** `sys.exit(1)` ensures the script terminates immediately with a non-zero exit code, which is the standard way to signal a failure to calling scripts or CI/CD pipelines. It also logs informative messages before exiting.
+*   **Identifies the invalid file:** The error logs will explicitly state which `worker_file` caused the `OSError`.
+*   **"Recover the missing data?"**: You cannot "recover" data that was never successfully written. However, by logging which specific `farm_id`, `type_id`, and `seed` failed, you can easily filter your task list and **re-run only the failed tasks** in a subsequent execution. The cleanup of incomplete worker files also helps here by preventing you from trying to re-aggregate invalid files.

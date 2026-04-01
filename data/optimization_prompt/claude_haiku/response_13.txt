@@ -1,0 +1,173 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files are corrupted** (invalid file signature), and the main process tries to read them *after* all workers have completed, with no validation. By then, it's too late to recover.
+
+The problem likely occurred during:
+1. **Incomplete writes** - A worker crashed mid-write
+2. **Concurrent access** - Multiple workers writing to the same file
+3. **Disk issues** - I/O failure during file creation
+4. **Early termination** - Worker killed before `h5py.File.close()` completed
+
+## Solution: Add Robust File Validation
+
+Here's a modified approach:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, max_retries=3):
+    """
+    Validate HDF5 file integrity before processing.
+    Returns True if valid, False otherwise.
+    """
+    if not os.path.exists(filepath):
+        logger.error(f"File does not exist: {filepath}")
+        return False
+    
+    if os.path.getsize(filepath) == 0:
+        logger.error(f"File is empty: {filepath}")
+        return False
+    
+    for attempt in range(max_retries):
+        try:
+            with h5py.File(filepath, 'r') as f:
+                # Attempt to read file structure
+                _ = list(f.keys())
+                logger.debug(f"File validation passed: {filepath}")
+                return True
+        except (OSError, RuntimeError) as e:
+            logger.warning(f"Attempt {attempt+1}/{max_retries} - File validation failed: {filepath}")
+            logger.warning(f"Error: {e}")
+            if attempt < max_retries - 1:
+                import time
+                time.sleep(1)  # Brief delay before retry
+    
+    logger.error(f"File is corrupted/invalid after {max_retries} attempts: {filepath}")
+    return False
+
+
+def safe_read_worker_file(worker_file):
+    """
+    Safely read worker file with validation.
+    Raises exception if file is invalid.
+    """
+    if not validate_hdf5_file(worker_file):
+        raise IOError(f"Invalid or corrupted HDF5 file: {worker_file}")
+    
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            data = {}
+            for key in h5_in.keys():
+                data[key] = h5_in[key][()]
+            return data
+    except Exception as e:
+        logger.error(f"Failed to read valid file: {worker_file}")
+        raise
+
+
+def main():
+    # ... your existing code ...
+    
+    worker_files = [...]  # List of worker files
+    failed_files = []
+    successful_files = []
+    
+    logger.info("Validating all worker files...")
+    
+    # Phase 1: Validate all files BEFORE processing
+    for worker_file in worker_files:
+        if validate_hdf5_file(worker_file):
+            successful_files.append(worker_file)
+        else:
+            failed_files.append(worker_file)
+    
+    # Phase 2: Handle failures
+    if failed_files:
+        logger.error(f"\n{'='*60}")
+        logger.error(f"CRITICAL: {len(failed_files)} corrupted worker files detected!")
+        logger.error(f"{'='*60}")
+        
+        for f in failed_files:
+            logger.error(f"  - {f}")
+        
+        logger.error(f"\nOptions:")
+        logger.error(f"  1. Delete corrupted files and re-run workers for those seeds")
+        logger.error(f"  2. Check backup files (if available)")
+        logger.error(f"  3. Investigate disk/I/O issues")
+        
+        # STOP CLEANLY
+        raise RuntimeError(
+            f"Cannot proceed: {len(failed_files)} corrupted files. "
+            f"See log for details."
+        )
+    
+    logger.info(f"All {len(successful_files)} worker files validated successfully")
+    
+    # Phase 3: Process valid files
+    for worker_file in successful_files:
+        try:
+            data = safe_read_worker_file(worker_file)
+            # Process data...
+        except Exception as e:
+            logger.error(f"Failed to process {worker_file}: {e}")
+            raise
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as e:
+        logger.critical(str(e))
+        exit(1)  # Exit with error code
+    except Exception as e:
+        logger.critical(f"Unexpected error: {e}", exc_info=True)
+        exit(2)
+```
+
+## Additional Safeguards for Workers
+
+Modify your worker process to ensure proper file closure:
+
+```python
+def worker_process(seed, output_file):
+    """Worker function with guaranteed file cleanup."""
+    temp_file = output_file + '.tmp'
+    
+    try:
+        with h5py.File(temp_file, 'w') as f:
+            # Write data
+            f.create_dataset('results', data=results)
+            # Explicit flush to disk
+            f.flush()
+        
+        # Atomic rename only after successful write
+        os.rename(temp_file, output_file)
+        logger.info(f"Successfully wrote: {output_file}")
+        
+    except Exception as e:
+        logger.error(f"Worker failed for seed {seed}: {e}")
+        # Clean up temp file
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
+```
+
+## Recovery Strategy
+
+```bash
+# 1. Identify which seeds failed
+ls -lh worker_*.h5 | awk '{print $5, $9}' | grep -E "^0 |^4[0-9] "
+
+# 2. Extract seed numbers from filenames
+# 3. Re-run only those seeds
+
+# 4. Check for partial backups
+find . -name "*.h5.tmp" -o -name "*.h5.bak"
+```
+
+This approach ensures **errors are caught early** before the main process fails, and provides **clear diagnostic information** for recovery.

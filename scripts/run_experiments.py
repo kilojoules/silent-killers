@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 # Import your new API module
 from silent_killers.llm_api import (
     OpenAIProvider, AnthropicProvider, GoogleProvider, DeepSeekProvider,
-    HuggingFaceProvider,
+    HuggingFaceProvider, TogetherProvider, OpenRouterProvider,
 )
 
 # Load environment variables from a .env file for API keys
@@ -23,6 +23,8 @@ PROVIDER_MAP = {
     "google": GoogleProvider,
     "deepseek": DeepSeekProvider,
     "huggingface": HuggingFaceProvider,
+    "together": TogetherProvider,
+    "openrouter": OpenRouterProvider,
 }
 
 def run_single_experiment(prompt: str, model_config: dict, seeds: int, output_dir: Path):
@@ -57,7 +59,8 @@ def run_single_experiment(prompt: str, model_config: dict, seeds: int, output_di
         print(f"    - Seed {i}/{seeds}: 📞 Calling API...")
         try:
             # Get the response from the LLM
-            response_text = llm.get_completion(prompt, max_tokens=max_tokens_for_run)
+            temperature = model_config.get("temperature", 0.7)
+            response_text = llm.get_completion(prompt, temperature=temperature, max_tokens=max_tokens_for_run)
             
             # Immediately save the response to disk
             output_path.write_text(response_text, encoding="utf-8")

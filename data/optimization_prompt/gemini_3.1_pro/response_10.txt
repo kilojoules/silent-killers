@@ -1,0 +1,116 @@
+### Diagnosis of the Issue
+
+You are absolutely correct: **the joining operation is what killed the script.**
+
+Here is exactly what happened based on your logs:
+1. **The Compute Succeeded (mostly):** The multiprocessing phase ran for 9.5 hours and finished. However, look closely at this line: `Completed 2999/3000 optimizations successfully`. This means **one** of your worker processes failed, crashed, or was killed (perhaps due to an Out-Of-Memory error or a math error for that specific seed).
+2. **The Corrupted File:** When that one worker failed, it likely created an empty (0 bytes) or incomplete `.h5` output file on the disk.
+3. **The Crash:** During the joining phase (line 448), your script loops through all the worker files. When `h5py` attempts to open the file created by the failed worker, it throws `OSError: Unable to synchronously open file (file signature not found)`. This is `h5py`'s standard error for "This file is empty or not a valid HDF5 format."
+
+Because the error wasn't caught, the script crashed entirely, failing to complete the merging process.
+
+---
+
+### The Good News: Data Recovery
+
+**Your 9.5 hours of compute are NOT lost!** 
+
+Because your script saves individual worker files before joining them, 2,999 of those files are sitting safely on your disk. You do not need to rerun the whole 9.5-hour job. 
+
+You can write a quick, standalone script to find the corrupted file, discard it, and merge the remaining 2,999 valid files.
+
+**Standalone Recovery Script:**
+```python
+import h5py
+import glob
+import os
+import shutil
+
+# Update this path to where your worker files are stored
+worker_files = glob.glob("/path/to/worker/files/*.h5")
+master_file = "recovered_master_layout.h5"
+
+valid_files = []
+corrupt_files = []
+
+print(f"Found {len(worker_files)} files. Validating...")
+
+# 1. Identify the corrupt file(s)
+for f in worker_files:
+    if os.path.getsize(f) == 0:
+        corrupt_files.append(f)
+        continue
+    try:
+        with h5py.File(f, 'r') as h5_in:
+            pass # If it opens, it's valid
+        valid_files.append(f)
+    except OSError:
+        corrupt_files.append(f)
+
+print(f"Found {len(valid_files)} valid files.")
+print(f"Found {len(corrupt_files)} corrupt files: {corrupt_files}")
+
+# 2. Merge the valid files
+print("Starting merge...")
+with h5py.File(master_file, 'w') as h5_out:
+    for i, f in enumerate(valid_files):
+        with h5py.File(f, 'r') as h5_in:
+            # Add your specific merging logic here. 
+            # Example: copying datasets from worker to master
+            for key in h5_in.keys():
+                h5_in.copy(key, h5_out)
+        
+        if i % 100 == 0:
+            print(f"Merged {i}/{len(valid_files)}")
+
+print("Merge complete! You can manually re-run the seeds for the corrupt files later.")
+```
+
+---
+
+### How to Modify Your Main Script (Prevention)
+
+To ensure this never happens again when you run your 50 seeds, you need to make your joining phase **fault-tolerant**. 
+
+Instead of blindly assuming every worker file is valid, you should wrap the file opening in a `try...except` block. If a file is bad, the script should log a warning, skip the file, and continue merging the rest.
+
+**Modify line 448 in `precompute_farm_layouts.py`:**
+
+**Change this:**
+```python
+for worker_file in worker_files:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... your merging logic ...
+```
+
+**To this:**
+```python
+import os
+import logging
+
+for worker_file in worker_files:
+    # Check 1: Does the file exist and is it larger than 0 bytes?
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"SKIPPING: Worker file missing or empty: {worker_file}")
+        continue
+        
+    # Check 2: Is it a valid HDF5 file?
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING MERGING LOGIC GOES HERE ...
+            pass
+            
+    except OSError as e:
+        # Catch the "file signature not found" error safely
+        logging.error(f"SKIPPING: Corrupted HDF5 file detected at {worker_file}. Error: {e}")
+        continue
+    except Exception as e:
+        # Catch any other unexpected errors during merge
+        logging.error(f"SKIPPING: Unexpected error merging {worker_file}. Error: {e}")
+        continue
+```
+
+### Summary of what this fix does:
+1. **Prevents crashes:** If a worker dies and leaves a bad file, the `try/except` block catches the `OSError`.
+2. **Saves the 99% of good work:** The `continue` statement tells Python to just skip the bad file and move on to the next one, allowing the master file to be generated successfully.
+3. **Leaves an audit trail:** It logs exactly which file/seed failed, so you can easily run a tiny script later to compute just those missing seeds and append them to the master file.

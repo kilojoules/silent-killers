@@ -1,0 +1,111 @@
+### Diagnosis of the Issue
+
+You are absolutely right: **the joining/merging operation is what killed the script.** 
+
+Here is exactly what happened:
+1. Your script uses multiprocessing to calculate 3000 farm layouts. Each worker process likely saves its results to a temporary individual `.h5` (or `.hdf5`) file.
+2. The log `Completed 2999/3000 optimizations successfully` is the smoking gun. It means **one** of your worker processes failed, crashed, or was killed (perhaps due to an out-of-memory error or an unhandled mathematical exception in the optimization).
+3. Because that worker failed, it either created an **empty file (0 bytes)** or a **partially written/corrupted file**.
+4. When your main process finished the progress bar, it looped through all 3000 worker files to merge them into one master file. When it hit the file from the failed worker, `h5py` tried to open it, couldn't find the binary HDF5 headers (`file signature not found`), and threw an `OSError`, crashing the entire 9-hour script before the merge could finish.
+
+*(Note: The repeated printout "130 possible points, 50 wt..." right before the end strongly suggests a specific optimization iteration was struggling, dumping stdout warnings before ultimately failing and corrupting its output file).*
+
+---
+
+### Part 1: How to recover your 9 hours of data
+
+**Do not rerun the 9-hour script yet!** Your data is still there. You have 2999 perfectly good worker files sitting in your directory. 
+
+You can write a quick standalone script to find the bad file, delete it, and merge the rest:
+
+```python
+import os
+import h5py
+import glob
+
+# Adjust this to match your worker file naming convention
+worker_files = glob.glob("path/to/worker_files/*.h5") 
+
+good_files = []
+bad_files = []
+
+# 1. Identify the bad file(s)
+for file in worker_files:
+    if os.path.getsize(file) == 0:
+        bad_files.append(file)
+        continue
+    try:
+        with h5py.File(file, 'r') as f:
+            pass # Just testing if it opens
+        good_files.append(file)
+    except OSError:
+        bad_files.append(file)
+
+print(f"Found {len(good_files)} good files and {len(bad_files)} bad files.")
+print(f"Bad files: {bad_files}")
+
+# 2. Merge the good files (You will need to adapt this to match lines 448+ of your original script)
+# with h5py.File('master_output.h5', 'w') as h5_out:
+#     for file in good_files:
+#         with h5py.File(file, 'r') as h5_in:
+#             # YOUR MERGING LOGIC HERE
+```
+
+---
+
+### Part 2: How to modify your script to prevent this
+
+To ensure the script detects this reliably and stops cleanly (or better yet, skips the bad file and saves the rest of your data), you need to wrap the merging logic in a `try...except` block.
+
+Modify lines **447-450** of `/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py` to look like this:
+
+#### Option A: Skip the bad file and save the rest (Recommended)
+This is usually preferred for long compute jobs so a single failure doesn't destroy the whole batch.
+
+```python
+import os
+import logging
+
+for worker_file in worker_files:
+    # Check if file is completely empty first
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file missing or empty: {worker_file}. Skipping.")
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING MERGE LOGIC HERE ...
+            pass
+            
+    except OSError as e:
+        # Catch the HDF5 signature error
+        logging.error(f"WARNING: Corrupted HDF5 file detected and skipped: {worker_file}. Error: {e}")
+        continue # Skip to the next file instead of crashing
+```
+
+#### Option B: Stop cleanly and immediately (As you requested)
+If you strictly want the process to halt the moment an invalid file is detected, do this:
+
+```python
+import os
+import logging
+import sys
+
+for worker_file in worker_files:
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"CRITICAL: Worker file missing or empty: {worker_file}.")
+        sys.exit(1) # Stop cleanly
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING MERGE LOGIC HERE ...
+            pass
+            
+    except OSError as e:
+        logging.error(f"CRITICAL: Corrupted HDF5 file detected: {worker_file}. Error: {e}")
+        # Close any open master files here if necessary, then exit
+        sys.exit(1) # Stop cleanly
+```
+
+### A tip for your worker functions
+To prevent the bad file from being created in the first place, check your worker function (the function doing the actual optimization). Ensure it has a `try...except` block around the optimization step. If the optimization fails, the worker should return a recognizable error state or delete its own partial `.h5` file before exiting, rather than leaving a corrupted file behind for the main process to trip over.

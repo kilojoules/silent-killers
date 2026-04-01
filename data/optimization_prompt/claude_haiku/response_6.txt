@@ -1,0 +1,218 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files are corrupted** (incomplete write, interrupted process, or failed worker). The main process tried to read them during the final aggregation step and crashed.
+
+Key problems:
+1. **No validation during worker execution** - corrupted files aren't detected until the end
+2. **No graceful cleanup** - the process crashes instead of reporting which worker failed
+3. **No recovery mechanism** - you lose all work from that batch
+
+# Solution: Robust Error Detection & Recovery
+
+Here's a modified script with proper validation:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, expected_keys=None):
+    """
+    Validate that an HDF5 file is readable and contains expected data.
+    
+    Args:
+        filepath: Path to HDF5 file
+        expected_keys: List of required top-level keys (optional)
+    
+    Returns:
+        (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Check if file is readable
+            _ = f.keys()
+            
+            # Validate expected keys if provided
+            if expected_keys:
+                missing_keys = set(expected_keys) - set(f.keys())
+                if missing_keys:
+                    return False, f"Missing keys: {missing_keys}"
+            
+            return True, "OK"
+    except OSError as e:
+        return False, f"HDF5 read error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
+def worker_task(args):
+    """
+    Modified worker function with built-in validation.
+    """
+    farm_id, farm_type, seed, output_file = args
+    
+    try:
+        # ... your optimization code ...
+        result = optimize_farm(farm_id, farm_type, seed)
+        
+        # Save with temporary file to prevent partial writes
+        temp_file = output_file + '.tmp'
+        with h5py.File(temp_file, 'w') as f:
+            f.create_dataset('result', data=result)
+        
+        # Validate before renaming
+        is_valid, msg = validate_hdf5_file(temp_file, expected_keys=['result'])
+        if not is_valid:
+            os.remove(temp_file)
+            return {
+                'status': 'FAILED',
+                'farm_id': farm_id,
+                'farm_type': farm_type,
+                'seed': seed,
+                'error': f"Validation failed: {msg}"
+            }
+        
+        # Atomic rename
+        os.rename(temp_file, output_file)
+        
+        return {
+            'status': 'SUCCESS',
+            'farm_id': farm_id,
+            'farm_type': farm_type,
+            'seed': seed,
+            'output_file': output_file
+        }
+    
+    except Exception as e:
+        # Clean up temp file if it exists
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        
+        return {
+            'status': 'FAILED',
+            'farm_id': farm_id,
+            'farm_type': farm_type,
+            'seed': seed,
+            'error': str(e)
+        }
+
+
+def main():
+    # ... your setup code ...
+    
+    failed_tasks = []
+    successful_tasks = []
+    
+    # Run workers
+    with Pool(num_workers) as pool:
+        for i, result in enumerate(pool.imap_unordered(worker_task, tasks)):
+            if result['status'] == 'FAILED':
+                logger.error(f"Worker failed: {result}")
+                failed_tasks.append(result)
+            else:
+                successful_tasks.append(result)
+            
+            logger.info(f"Completed {i+1}/{len(tasks)} tasks")
+    
+    # Report failures
+    if failed_tasks:
+        logger.error(f"\n{'='*60}")
+        logger.error(f"FAILED TASKS: {len(failed_tasks)}/{len(tasks)}")
+        logger.error(f"{'='*60}")
+        for task in failed_tasks:
+            logger.error(f"  {task}")
+        logger.error(f"{'='*60}\n")
+    
+    # Validate all output files before aggregation
+    logger.info("Validating all worker output files...")
+    invalid_files = []
+    
+    for task in successful_tasks:
+        output_file = task['output_file']
+        is_valid, msg = validate_hdf5_file(output_file)
+        
+        if not is_valid:
+            logger.error(f"Invalid file: {output_file} - {msg}")
+            invalid_files.append({
+                'file': output_file,
+                'task': task,
+                'error': msg
+            })
+    
+    if invalid_files:
+        logger.error(f"\n{'='*60}")
+        logger.error(f"INVALID FILES DETECTED: {len(invalid_files)}")
+        logger.error(f"{'='*60}")
+        for item in invalid_files:
+            logger.error(f"  {item['file']}: {item['error']}")
+        logger.error(f"{'='*60}\n")
+        
+        # Option 1: Stop completely
+        raise RuntimeError(
+            f"Found {len(invalid_files)} corrupted files. "
+            f"Cannot proceed safely. Rerun failed tasks."
+        )
+        
+        # Option 2: Continue with valid files only (less safe)
+        # logger.warning("Proceeding with valid files only...")
+        # successful_tasks = [t for t in successful_tasks 
+        #                     if t['output_file'] not in [i['file'] for i in invalid_files]]
+    
+    # Aggregate results
+    logger.info(f"Aggregating {len(successful_tasks)} valid results...")
+    aggregate_results(successful_tasks)
+    
+    logger.info("Done!")
+
+
+if __name__ == '__main__':
+    main()
+```
+
+# Recovery Strategy
+
+Since you have checkpoint files, try this:
+
+```python
+def recover_from_checkpoints(checkpoint_dir, output_dir):
+    """
+    Identify which tasks completed and which need re-running.
+    """
+    completed = set()
+    for f in Path(checkpoint_dir).glob('*.h5'):
+        is_valid, _ = validate_hdf5_file(f)
+        if is_valid:
+            # Extract task ID from filename
+            task_id = f.stem
+            completed.add(task_id)
+            logger.info(f"✓ Valid checkpoint: {task_id}")
+        else:
+            logger.warning(f"✗ Corrupted checkpoint: {f.name}")
+    
+    # Re-run missing tasks
+    missing_tasks = [t for t in all_tasks if t['id'] not in completed]
+    logger.info(f"Need to re-run {len(missing_tasks)} tasks")
+    
+    return missing_tasks
+```
+
+# Key Improvements
+
+| Problem | Solution |
+|---------|----------|
+| No validation | Check files immediately after write |
+| Partial writes | Use atomic rename (`.tmp` → final) |
+| Silent failures | Log all worker errors with details |
+| Crash on bad file | Validate before aggregation, fail cleanly |
+| No recovery path | Track which tasks succeeded vs failed |
+
+**Run this and you'll immediately know which seed/farm/type failed!**

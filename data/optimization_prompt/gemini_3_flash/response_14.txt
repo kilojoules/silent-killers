@@ -1,0 +1,101 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific HDF5 error. It occurs when `h5py` attempts to open a file that does not have the required HDF5 header (the "signature").
+
+**The likely culprits are:**
+1.  **Truncated/Empty Files:** A worker process started creating a file but crashed, was killed by an OOM (Out Of Memory) killer, or the disk filled up before it could write the header and close the file.
+2.  **Race Conditions:** The main process tried to open a worker file while the worker was still finalizing the write or closing the handle.
+3.  **Silent Worker Failure:** One of your 3000 tasks (specifically the 3000th one, based on your `2999/3000` log) failed to write its output but left an empty or corrupted file on the disk.
+
+The "joining" operation failed because it assumed every file produced by the workers was a valid, healthy HDF5 file. When it hit the one "bad" file, the whole script crashed, preventing the successful 2999 results from being merged.
+
+---
+
+### How to Modify the Script
+
+To make this robust, you need two things: **Validation** before opening and **Atomic Writing** in the workers.
+
+#### 1. Modify the Main (Joining) Loop
+Wrap the file opening in a check. Instead of crashing, the script should log the error, skip the bad file, and proceed with the valid data.
+
+```python
+import h5py
+import os
+import logging
+
+# ... inside your main() or joining function ...
+
+successful_merges = 0
+for worker_file in worker_files:
+    # 1. Check if file exists and is not empty
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file {worker_file} is missing or empty. Skipping.")
+        continue
+
+    # 2. Check if it is a valid HDF5 file signature
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"Worker file {worker_file} is corrupted (invalid HDF5 signature). Skipping.")
+        # Optional: os.remove(worker_file) # Clean up the trash
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... your logic to copy data to the master file ...
+            successful_merges += 1
+    except Exception as e:
+        logging.error(f"Unexpected error reading {worker_file}: {e}")
+        continue
+
+logging.info(f"Successfully merged {successful_merges} files.")
+```
+
+#### 2. Modify the Worker Function (Prevention)
+To prevent "signature not found" errors, ensure workers write to a temporary file and only rename it to the final filename once the file is successfully closed.
+
+```python
+import shutil
+import tempfile
+
+def worker_task(seed, output_path):
+    # Create a temporary filename in the same directory
+    tmp_path = output_path + ".tmp"
+    
+    try:
+        with h5py.File(tmp_path, 'w') as f:
+            # ... perform optimization ...
+            # ... write data ...
+            f.flush() 
+        
+        # Only if we reach here was the file written successfully
+        os.replace(tmp_path, output_path) 
+    except Exception as e:
+        logging.error(f"Worker failed on seed {seed}: {e}")
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise # Re-raise so the multiprocessing pool knows it failed
+```
+
+---
+
+### How to recover your missing data?
+
+Since you have 2999 successful logs but the crash happened during the merge, your data is likely still sitting in those "worker files" on your disk.
+
+1.  **Identify the bad file:** Run this small snippet in the directory where the worker files are:
+    ```python
+    import h5py
+    import glob
+    import os
+
+    for f in glob.glob("worker_*.h5"): # Adjust pattern to your filenames
+        if not h5py.is_hdf5(f):
+            print(f"CORRUPT: {f} (Size: {os.path.getsize(f)} bytes)")
+    ```
+2.  **Delete the corrupt file(s).**
+3.  **Re-run your script:** If you implement the "Validation" logic above, the script will skip the missing one and successfully merge the 2999 files into your final results file.
+4.  **Rerun only the missing seed:** Look at the filename of the corrupt file to see which seed/farm type it was, and run just that one manually.
+
+### Summary of Improvements
+*   **`h5py.is_hdf5(path)`**: This is your best friend. It checks the first few bytes of the file for the HDF5 signature without trying to parse the whole tree.
+*   **Atomic Renaming**: Writing to `.h5.tmp` and then using `os.replace()` ensures the main process never sees a partially written file.
+*   **Try/Except in Merging**: Never let one bad file kill a 9-hour processing job. Log it and move on.

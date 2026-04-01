@@ -1,0 +1,273 @@
+Thanks for sharing the full code! I see what you’re doing: calibrating the wake deficit and turbulence model parameters against observed flow deficits, using Bayesian Optimization to minimize RMSE between the model and data over a spatial ROI and multiple TI/WS conditions.
+
+---
+
+### Initial thoughts on your approach:
+1. **Good structure for optimization:**
+   - You parametrize the wake deficit and turbulence models nicely.
+   - The evaluation function `evaluate_rmse` instantiates the model, runs the simulation, and computes RMSE.
+   - You run Bayesian Optimization and track convergence with an animation.
+
+2. **Flow field error reporting:**
+   - You mentioned wanting to improve the flow field plots to report average and P90 errors. That’s a good idea since spatial errors are often non-Gaussian and spatially heterogeneous.
+   - Consider plotting spatial maps of median error, P90 (90th percentile) error, and maybe spatial RMSE.
+   - Also, reporting statistics *over time* and *over the spatial domain* separately can give insights into temporal vs spatial model performance.
+
+3. **Velocity vs deficit data:**
+   - You rightly note that `flow_map.WS_eff` is velocity, while reference data is velocity *deficits*.
+   - Your error calculation is: `(sim_res.WS - flow_map.WS_eff) / sim_res.WS` which looks like a normalized velocity deficit prediction.
+   - Make sure to consistently compare deficits to deficits or velocities to velocities. I recommend explicitly computing deficits as `(U_inf - U)/U_inf` for both sim and obs, then comparing these.
+
+4. **Code modularization:**
+   - The code is quite linear and has some repeated logic.
+   - You can improve readability and maintainability by modularizing:
+     - A function to instantiate the wake farm model (`wfm`) given parameters and config flags.
+     - A function to run simulation and extract the flow map and predictions.
+     - A function to calculate error metrics (RMSE, median error, p90 error).
+     - Separate plotting functions for convergence, parameter bars, and flow field error maps.
+
+---
+
+### A modular rewrite proposal:
+
+I’ll outline a refactored approach with modular functions and clear logic while preserving your deficit settings, MODEL and UPSTREAM logic.
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import xarray as xr
+
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit, BlondelSuperGaussianDeficit2020
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake import HorizontalGrid
+
+from py_wake.deficit_models.utils import ct2a_mom1d
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+
+# === Global constants and data loading ===
+dat = xr.load_dataset('./DTU10MW.nc')
+turbine = DTU10MW()
+D = turbine.diameter()
+dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+
+DOWNWIND = True
+MODEL = 2  # 1 or 2
+
+if MODEL not in {1, 2}:
+    raise ValueError("MODEL must be 1 or 2")
+
+if DOWNWIND:
+    X_LB, X_UB = 2, 10
+else:
+    X_LB, X_UB = -2, -1
+
+roi_x = slice(X_LB * D, X_UB * D)
+roi_y = slice(-2 * D, 2 * D)
+flow_roi = dat.sel(x=roi_x, y=roi_y)
+target_x = flow_roi.x
+target_y = flow_roi.y
+
+TIs = np.arange(0.05, 0.45, 0.05)
+WSs = np.arange(4, 11)
+full_ti = np.repeat(TIs, WSs.size)
+full_ws = np.tile(WSs, TIs.size)
+
+site = Hornsrev1Site()
+
+# === Function to instantiate model given parameters ===
+def create_wake_farm_model(params, downwind=DOWNWIND, model=MODEL):
+    # Default args containers
+    def_args = {}
+    turb_args = {}
+    blockage_args = {}
+
+    if downwind:
+        if model == 1:
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            blockage_args = {}
+        else:
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel()
+            )
+            wake_deficitModel.WS_key = 'WS_jlk'
+            blockage_args = {}
+    else:
+        def_args = {}
+        turb_args = {}
+        wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+        blockage_args = {
+            'ss_alpha': params['ss_alpha'],
+            'ss_beta': params['ss_beta'],
+            'r12p': np.array([params['rp1'], params['rp2']]),
+            'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+        }
+        if model == 2:
+            blockage_args['groundModel'] = Mirror()
+
+    wfm = All2AllIterative(
+        site, turbine,
+        wake_deficitModel=wake_deficitModel,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=CrespoHernandez(**turb_args),
+        blockage_deficitModel=SelfSimilarityDeficit2020(**blockage_args)
+    )
+    return wfm
+
+# === Run simulation and get flow map and predicted deficits ===
+def run_simulation(wfm, ws, ti, wd=270, x_grid=target_x, y_grid=target_y):
+    sim_res = wfm([0], [0], ws=ws, TI=ti, wd=[wd] * len(ws), time=True)
+    flow_map = sim_res.flow_map(HorizontalGrid(x=x_grid, y=y_grid))
+    return sim_res, flow_map
+
+# === Compute normalized velocity deficit from velocity ===
+def compute_deficit(U, U_inf):
+    # Avoid division by zero
+    return (U_inf - U) / np.maximum(U_inf, 1e-8)
+
+# === Evaluate model error (RMSE over space and time) ===
+def evaluate_rmse(params):
+    try:
+        wfm = create_wake_farm_model(params)
+        sim_res, flow_map = run_simulation(wfm, full_ws, full_ti)
+
+        # Build predicted deficits for all times:
+        preds = []
+        for t in range(len(full_ws)):
+            U_sim = sim_res.WS.isel(time=t)
+            U_eff = flow_map.WS_eff.isel(h=0, time=t)
+            deficit_pred = compute_deficit(U_eff, U_sim)
+            preds.append(deficit_pred)
+
+        pred_all = xr.concat(preds, dim='time')
+
+        # Interpolate observed deficits to current CT, TI, z=0:
+        obs_values = []
+        for t in range(len(full_ws)):
+            this_pred_sim = sim_res.isel(time=t, wt=0)
+            obs_def = flow_roi.deficits.interp(ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0)
+            obs_values.append(obs_def.T)
+
+        all_obs = xr.concat(obs_values, dim='time')
+
+        # Calculate RMSE over x,y and average over time
+        diff = all_obs - pred_all
+        rmse = float(np.sqrt((diff ** 2).mean(dim=['x', 'y'])).mean(dim='time'))
+        if np.isnan(rmse):
+            return -0.5
+        return -rmse
+    except Exception as e:
+        print(f"Error during evaluation: {e}")
+        return -0.5
+
+# === Additional error statistics for reporting ===
+def compute_error_stats(diff):
+    # diff: xarray DataArray with dims [time, x, y]
+    rmse_spatial = np.sqrt((diff ** 2).mean(dim=['x', 'y']))
+    median_err = diff.median(dim=['x', 'y'])
+    p90_err = diff.quantile(0.9, dim=['x', 'y'])
+    return rmse_spatial, median_err, p90_err
+
+# === Plotting functions ===
+def plot_error_maps(diff, x_grid, y_grid, time_idx, save_path=None):
+    fig, axs = plt.subplots(3, 1, figsize=(6, 15))
+    vmin, vmax = np.percentile(diff.values, [5, 95])
+    c0 = axs[0].contourf(x_grid, y_grid, diff.isel(time=time_idx).T, cmap='RdBu_r', vmin=vmin, vmax=vmax)
+    fig.colorbar(c0, ax=axs[0])
+    axs[0].set_title(f'Difference at time {time_idx}')
+    axs[0].set_ylabel('y')
+    axs[0].set_xlabel('x')
+
+    rmse_spatial, median_err, p90_err = compute_error_stats(diff)
+
+    axs[1].plot(rmse_spatial, label='RMSE spatial')
+    axs[1].plot(median_err, label='Median error')
+    axs[1].plot(p90_err, label='90th percentile error')
+    axs[1].set_title('Error statistics over time')
+    axs[1].legend()
+
+    if save_path:
+        plt.savefig(save_path)
+    plt.close()
+
+# === Main execution ===
+if __name__ == "__main__":
+    # Example usage:
+    # 1) Run optimization here (your existing optimization code)
+    # 2) After optimization, create final model with best params
+    # 3) Run simulation, compute and plot error statistics
+
+    # Assume best_params is obtained from optimizer
+    best_params = {...}  # Replace with actual best params dict from optimization
+
+    wfm = create_wake_farm_model(best_params)
+    sim_res, flow_map = run_simulation(wfm, full_ws, full_ti)
+
+    preds = []
+    obs_values = []
+    for t in range(len(full_ws)):
+        U_sim = sim_res.WS.isel(time=t)
+        U_eff = flow_map.WS_eff.isel(h=0, time=t)
+        deficit_pred = compute_deficit(U_eff, U_sim)
+        preds.append(deficit_pred)
+
+        this_pred_sim = sim_res.isel(time=t, wt=0)
+        obs_def = flow_roi.deficits.interp(ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0)
+        obs_values.append(obs_def.T)
+
+    pred_all = xr.concat(preds, dim='time')
+    all_obs = xr.concat(obs_values, dim='time')
+
+    diff = all_obs - pred_all
+    rmse_spatial, median_err, p90_err = compute_error_stats(diff)
+
+    # Plot error for first time step as example
+    plot_error_maps(diff, target_x, target_y, time_idx=0, save_path='error_map_t0.png')
+
+    print(f"Overall RMSE (mean over time): {float(rmse_spatial.mean())}")
+    print(f"Median error at t=0: {float(median_err.isel(time=0))}")
+    print(f"90th percentile error at t=0: {float(p90_err.isel(time=0))}")
+
+```
+
+---
+
+### Key improvements:
+- **Clear separation of concerns**: model creation, simulation running, error computation, and plotting are separated into functions.
+- **Consistent deficit calculation**: both simulation and observed data are converted to normalized velocity deficits before comparison.
+- **Error stats beyond RMSE**: median and p90 error over space can be computed and plotted to better understand error distribution.
+- **Easier to extend**: you can add more metrics, or change model parameters, without cluttering the main script.
+
+---
+
+### About your animation and plots:
+- Keep the optimization animation as it is; just move it to a separate function.
+- For flow field plots, consider plotting maps of **median error** and **P90 error** over space instead of just raw differences.
+- You can also plot error histograms aggregated over the ROI or time.
+
+---
+
+### Final notes:
+- Make sure to test the modular functions independently.
+- Use logging or exception handling to catch issues during parameter evaluation.
+- You might want to cache simulations during optimization to speed up repeated calls with identical parameters.
+
+---
+
+If you want, I can help you build the entire modularized code with integration into your current optimization workflow and plotting. Just let me know!

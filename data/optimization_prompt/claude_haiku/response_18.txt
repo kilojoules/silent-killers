@@ -1,0 +1,246 @@
+# Diagnosis
+
+The issue is clear: **one or more worker HDF5 files are corrupted** (incomplete/truncated writes). The error occurs when the main process tries to read results from a worker file after all workers complete.
+
+**Root cause**: Worker processes likely crashed or were interrupted mid-write, leaving incomplete HDF5 files. The main process doesn't validate file integrity until the end, so it processes 2999/3000 successfully before hitting the corrupted file.
+
+---
+
+# Solution: Robust File Validation
+
+Here's a modified script with comprehensive error detection and recovery:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_h5_file(filepath, required_keys=None):
+    """
+    Validate HDF5 file integrity.
+    
+    Args:
+        filepath: Path to HDF5 file
+        required_keys: List of required dataset/group names
+        
+    Returns:
+        (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty (0 bytes): {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Check if file structure is readable
+            if required_keys:
+                missing = [k for k in required_keys if k not in f]
+                if missing:
+                    return False, f"Missing required keys: {missing}"
+            
+            # Verify file can be fully read
+            for key in f.keys():
+                try:
+                    _ = f[key][()]  # Load data to verify integrity
+                except Exception as e:
+                    return False, f"Cannot read dataset '{key}': {str(e)}"
+        
+        return True, "OK"
+    
+    except OSError as e:
+        return False, f"HDF5 format error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
+def check_worker_files_before_joining(worker_files, required_keys=None):
+    """
+    Validate all worker files before attempting to join results.
+    
+    Args:
+        worker_files: List of worker file paths
+        required_keys: Required datasets in each file
+        
+    Returns:
+        (all_valid, corrupted_files_dict)
+    """
+    corrupted = {}
+    
+    for filepath in worker_files:
+        is_valid, error_msg = validate_h5_file(filepath, required_keys)
+        if not is_valid:
+            corrupted[filepath] = error_msg
+            logger.error(f"Corrupted file detected: {filepath}\n  → {error_msg}")
+    
+    return len(corrupted) == 0, corrupted
+
+
+def recover_from_corrupted_files(corrupted_files, worker_files):
+    """
+    Attempt recovery by removing corrupted files and restarting those tasks.
+    
+    Returns:
+        List of task IDs to reprocess
+    """
+    tasks_to_reprocess = []
+    
+    for filepath in corrupted_files.keys():
+        try:
+            os.remove(filepath)
+            logger.warning(f"Deleted corrupted file: {filepath}")
+            
+            # Extract task ID from filename (adjust based on your naming scheme)
+            # Example: worker_task_123.h5 → 123
+            task_id = extract_task_id(filepath)
+            if task_id is not None:
+                tasks_to_reprocess.append(task_id)
+        except Exception as e:
+            logger.error(f"Failed to delete {filepath}: {e}")
+    
+    return tasks_to_reprocess
+
+
+def extract_task_id(filepath):
+    """Extract task ID from worker filename."""
+    try:
+        filename = Path(filepath).stem
+        # Adjust regex based on your naming scheme
+        import re
+        match = re.search(r'task_(\d+)', filename)
+        if match:
+            return int(match.group(1))
+    except Exception as e:
+        logger.warning(f"Could not extract task ID from {filepath}: {e}")
+    return None
+
+
+# ============ MODIFIED MAIN FUNCTION ============
+
+def main():
+    # ... your existing code ...
+    
+    # Step 1: Collect all worker files
+    worker_files = [...]  # List of all worker output files
+    required_keys = ['results', 'metadata']  # Adjust to your schema
+    
+    logger.info(f"Validating {len(worker_files)} worker files...")
+    
+    # Step 2: Validate ALL files before joining
+    all_valid, corrupted_files = check_worker_files_before_joining(
+        worker_files, 
+        required_keys
+    )
+    
+    if not all_valid:
+        logger.error(f"Found {len(corrupted_files)} corrupted files!")
+        
+        # Option A: Fail fast and report
+        logger.error("Corrupted files:")
+        for filepath, error in corrupted_files.items():
+            logger.error(f"  - {filepath}: {error}")
+        
+        # Option B: Attempt recovery
+        tasks_to_reprocess = recover_from_corrupted_files(
+            corrupted_files, 
+            worker_files
+        )
+        
+        if tasks_to_reprocess:
+            logger.warning(f"Need to reprocess {len(tasks_to_reprocess)} tasks: {tasks_to_reprocess}")
+            logger.warning("Restart the script to reprocess these tasks")
+            # Optionally: save task IDs to file for restart
+            with open('tasks_to_reprocess.txt', 'w') as f:
+                f.write('\n'.join(map(str, tasks_to_reprocess)))
+        
+        raise RuntimeError(f"Cannot continue with {len(corrupted_files)} corrupted files")
+    
+    logger.info("All worker files validated successfully")
+    
+    # Step 3: Safe joining operation
+    try:
+        with h5py.File(output_file, 'w') as h5_out:
+            for worker_file in worker_files:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # Copy data safely
+                    for key in h5_in.keys():
+                        h5_in.copy(h5_in[key], h5_out, name=key)
+    except Exception as e:
+        logger.error(f"Error during joining: {e}")
+        raise
+    
+    logger.info("Successfully completed all operations")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+# Additional Recommendations
+
+## 1. **Add Health Checks During Worker Processing**
+```python
+def worker_process(task_id, output_file):
+    """Worker with periodic file validation."""
+    try:
+        # ... do work ...
+        
+        # Periodic validation
+        if task_id % 10 == 0:
+            is_valid, msg = validate_h5_file(output_file)
+            if not is_valid:
+                logger.error(f"Worker {task_id}: File validation failed: {msg}")
+                raise RuntimeError(f"Worker output corrupted: {msg}")
+        
+        # Ensure file is properly closed
+        return True
+    except Exception as e:
+        logger.error(f"Worker {task_id} failed: {e}")
+        # Clean up partial file
+        if os.path.exists(output_file):
+            os.remove(output_file)
+        raise
+```
+
+## 2. **Use Atomic Writes**
+```python
+import tempfile
+
+def safe_write_h5(data, final_path):
+    """Write to temp file, then atomically rename."""
+    temp_fd, temp_path = tempfile.mkstemp(suffix='.h5')
+    os.close(temp_fd)
+    
+    try:
+        with h5py.File(temp_path, 'w') as f:
+            # Write data
+            f.create_dataset('results', data=data)
+        
+        # Atomic rename
+        os.replace(temp_path, final_path)
+    except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+```
+
+## 3. **Monitor Worker Processes**
+```python
+import multiprocessing as mp
+
+def monitor_workers(processes, check_interval=60):
+    """Monitor worker health."""
+    while any(p.is_alive() for p in processes):
+        for i, p in enumerate(processes):
+            if not p.is_alive() and p.exitcode != 0:
+                logger.error(f"Worker {i} crashed with code {p.exitcode}")
+        time.sleep(check_interval)
+```
+
+This approach ensures corrupted files are detected **before** the joining step and provides recovery options.

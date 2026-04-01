@@ -1,0 +1,106 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic HDF5 error. It means the file exists on the disk, but **it is not a valid HDF5 file.** 
+
+**Why did this happen?**
+1. **Partial Writes:** A worker process was likely interrupted (due to a crash, out-of-memory error, or a timeout) while it was writing the file. It created the file handle, but never wrote the HDF5 header or closed it properly.
+2. **Zero-Byte Files:** If a process crashes immediately upon creating a file, the file remains at 0 bytes.
+3. **The "2999/3000" Clue:** Your logs show `Completed 2999/3000`. This confirms that exactly one worker failed to finish its job correctly, leaving behind a "ghost" or corrupted file that the main process then tried to merge.
+
+---
+
+### How to Recover the Missing Data
+Before fixing the script, you can identify which file is the culprit so you don't have to re-run all 3000 layouts.
+
+1. **Find the corrupted file:**
+   Run this in your terminal in the directory where the worker files are stored:
+   ```bash
+   # Find files that are 0 bytes
+   find . -name "*.h5" -size 0
+   
+   # Or use python to check validity
+   python -c "import h5py, glob; [print(f) for f in glob.glob('*.h5') if not h5py.is_hdf5(f)]"
+   ```
+2. **Action:** Delete the corrupted file. Since you know it was seed 50 (or whichever one is missing), you can re-run just that specific seed manually or via the script.
+
+---
+
+### How to Modify the Script for Reliability
+
+To ensure this doesn't happen again, we need to implement **Atomic Writes** and **Validation Checks**.
+
+#### 1. Implement `is_hdf5` Validation
+Before trying to open a file in the "Join" phase, check if it's actually a valid HDF5 file.
+
+```python
+import h5py
+import os
+import logging
+
+# ... inside your main() or join function ...
+
+valid_files = []
+for worker_file in worker_files:
+    if not os.path.exists(worker_file):
+        logging.error(f"Missing file: {worker_file}")
+        continue
+        
+    if h5py.is_hdf5(worker_file):
+        valid_files.append(worker_file)
+    else:
+        logging.error(f"Corrupted HDF5 file detected (invalid signature): {worker_file}")
+        # Optionally: os.remove(worker_file) 
+        # Stop the process if you want a clean exit
+        raise RuntimeError(f"Critical Error: {worker_file} is corrupted. Stopping merge.")
+
+# Proceed with joining only valid_files
+```
+
+#### 2. Use "Atomic" Renaming in Workers
+The best way to prevent the "File Signature Not Found" error is to ensure the file only exists if it is 100% complete. Modify the worker function to write to a `.tmp` file and rename it only after closing.
+
+**In your worker function:**
+```python
+def worker_task(output_path, ...):
+    tmp_path = output_path + ".tmp"
+    try:
+        with h5py.File(tmp_path, 'w') as f:
+            # ... perform optimization and write data ...
+            pass 
+        
+        # If we reach here, the file was closed successfully.
+        # Now rename it to the final filename.
+        os.rename(tmp_path, output_path)
+        
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path) # Clean up the mess
+        raise e
+```
+
+#### 3. Improved Joining Logic
+Modify the loop around line 448 in your `precompute_farm_layouts.py` to be more resilient:
+
+```python
+# Replace the failing block with something like this:
+for worker_file in worker_files:
+    try:
+        if not h5py.is_hdf5(worker_file):
+            raise ValueError("Invalid HDF5 signature")
+            
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... Copy data logic ...
+            pass
+            
+    except (OSError, ValueError) as e:
+        print(f"\nFATAL ERROR: Worker file {worker_file} is unreadable or corrupted.")
+        print(f"Error details: {e}")
+        print("Suggestion: Delete this file and re-run the specific seed.")
+        import sys
+        sys.exit(1) # Stop the process cleanly so you don't produce a corrupted final file
+```
+
+### Summary of changes recommended:
+1. **Check for validity:** Use `h5py.is_hdf5()` before opening.
+2. **Atomic Writes:** Workers should write to `filename.h5.tmp` and rename to `filename.h5` only on success.
+3. **Explicit Exit:** If a file is bad, `sys.exit(1)` immediately. It is better to stop and fix one file than to spend 9 hours and end up with a crash that leaves you wondering which of the 3000 files failed.

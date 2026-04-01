@@ -1,0 +1,161 @@
+Based on the error log and traceback, here's a diagnosis of the issue and a robust solution to prevent it:
+
+### Diagnosis
+1. **Core Problem**: 
+   - One worker file is **corrupted or incomplete** (specifically, it lacks the HDF5 file signature)
+   - The main process crashes when trying to read this file with `h5py.File()`
+   - Error: `OSError: Unable to synchronously open file (file signature not found)`
+
+2. **Root Cause**:
+   - A worker process **failed to properly finalize its HDF5 file** before exiting
+   - Common scenarios:
+     - Worker crashed/killed during file write (OOM, SIGKILL, etc.)
+     - Disk full during write operation
+     - Worker terminated before `h5py` could flush metadata
+   - The progress bar reached 3000/3000 because workers *reported completion* (likely after writing partial data), but didn't guarantee **valid file closure**.
+
+3. **Critical Flaw in Current Code**:
+   - No validation of worker file integrity *before* processing
+   - Unhandled exception during file reading crashes entire process
+   - No mechanism to identify/recover from corrupted files
+
+### Solution: Robust File Validation
+Modify the result collection phase to **validate files before processing** and fail cleanly. Here's the exact fix:
+
+```python
+import h5py
+import os
+import sys
+import logging
+
+def is_valid_h5_file(file_path: str) -> bool:
+    """Check if file is a valid HDF5 file without loading data."""
+    if not os.path.exists(file_path):
+        return False
+    
+    try:
+        # Quick signature check (avoids full file load)
+        with open(file_path, 'rb') as f:
+            signature = f.read(8)
+            return signature == b'\x89HDF\r\n\x1a\n'
+    except Exception:
+        return False
+
+def main():
+    # ... [existing code up to worker file collection] ...
+    
+    worker_files = [...]  # Your list of worker output files
+    
+    # VALIDATE FILES BEFORE PROCESSING
+    valid_files = []
+    corrupted_files = []
+    
+    for f in worker_files:
+        if not is_valid_h5_file(f):
+            corrupted_files.append(f)
+            continue
+        valid_files.append(f)
+    
+    # Handle corruption immediately
+    if corrupted_files:
+        logging.critical(
+            f"ABORTING: Found {len(corrupted_files)} corrupted worker files:\n"
+            + "\n".join(f"  - {f}" for f in corrupted_files)
+        )
+        logging.info(f"Successfully processed {len(valid_files)}/{len(worker_files)} valid files")
+        
+        # Option: Delete corrupted files to prevent reuse
+        for f in corrupted_files:
+            try:
+                os.remove(f)
+                logging.debug(f"Removed corrupted file: {f}")
+            except Exception as e:
+                logging.warning(f"Failed to delete {f}: {e}")
+        
+        sys.exit(1)  # Clean exit with error code
+    
+    # PROCESS ONLY VALID FILES
+    results = []
+    for f in valid_files:
+        with h5py.File(f, 'r') as h5_in:
+            # ... [existing result processing] ...
+            results.append(processed_result)
+    
+    logging.info(f"COMPLETED: Successfully processed {len(results)}/{len(worker_files)} files")
+    # ... [rest of your code] ...
+```
+
+### Key Improvements
+
+1. **Pre-Validation with Signature Check**:
+   - Uses raw byte check (`b'\x89HDF\r\n\x1a\n'`) instead of `h5py` to avoid crash
+   - Verifies file integrity **before** attempting to open with h5py
+   - Extremely fast (reads only first 8 bytes)
+
+2. **Clean Failure Handling**:
+   - Immediately identifies corrupted files
+   - Provides explicit error message with filenames
+   - Deletes corrupted files (optional but recommended)
+   - Exits with `sys.exit(1)` instead of crashing
+
+3. **Recovery Guidance**:
+   - Logs exactly which files failed
+   - Preserves valid results (2999/3000 in your case)
+   - Enables targeted re-runs of failed tasks
+
+### Why This Works
+- **Reliable Detection**: The HDF5 signature check is the *first thing* the HDF5 library checks internally. By validating this upfront, we avoid h5py's crash-prone file opening.
+- **Safe Execution**: Never attempts to open invalid files with h5py
+- **Recovery Path**: With corrupted filenames logged, you can:
+  ```bash
+  # Example: Re-run only failed tasks
+  python precompute_farm_layouts.py --farm 9 --type 5 --seed 24
+  ```
+
+### Additional Recommendations
+1. **Worker-Side Fix** (Prevent corruption):
+   ```python
+   # In worker process code
+   try:
+       with h5py.File(output_file, 'w') as f:
+           # ... write data ...
+   finally:
+       # Ensure file is properly closed even on crash
+       if 'f' in locals():
+           f.close()
+   ```
+
+2. **Disk Space Check**:
+   Add before starting workers:
+   ```python
+   import shutil
+   if shutil.disk_usage('.').free < (1024 ** 3):  # 1GB buffer
+       logging.critical("ABORT: Insufficient disk space")
+       sys.exit(1)
+   ```
+
+3. **Atomic Writes** (Advanced):
+   - Have workers write to temporary files
+   - Rename to final name only after successful write:
+     ```python
+     tmp_file = output_file + ".tmp"
+     with h5py.File(tmp_file, 'w') as f:
+         # ... write data ...
+     os.rename(tmp_file, output_file)  # Atomic on most filesystems
+     ```
+
+This solution ensures:
+✅ Corrupted files are detected **before** processing  
+✅ Process exits cleanly with actionable error  
+✅ Valid results are preserved  
+✅ Exact failure points are identified for recovery  
+✅ Prevents recurrence of the `file signature not found` error  
+
+After implementing this, your log would show:
+```
+CRITICAL:main:ABORTING: Found 1 corrupted worker files:
+  - worker_farm9_type5_seed24.h5
+INFO:main:Successfully processed 2999/3000 valid files
+DEBUG:main:Removed corrupted file: worker_farm9_type5_seed24.h5
+```
+...allowing you to immediately re-run just the failed task.

@@ -1,0 +1,119 @@
+### Diagnosis of the Issue
+The error occurs during the aggregation phase after all worker processes have completed. The traceback shows:
+```
+OSError: Unable to synchronously open file (file signature not found)
+```
+This indicates that one of the worker output files (HDF5) is **corrupted or invalid**—specifically, it lacks the HDF5 file signature. The key observations:
+
+1. **Progress Bar vs. Reality**: 
+   - The progress bar shows `3000/3000` completed, but the log states `Completed 2999/3000 optimizations successfully`.
+   - This discrepancy means **one worker failed silently** (likely during file writing), but the main process wasn't notified.
+
+2. **Root Cause**:
+   - A worker process created an output file but **failed to write valid HDF5 data** (e.g., due to a crash during writing, disk full, or unhandled exception).
+   - The main process assumed all files were valid and attempted to read them during aggregation, causing the crash when encountering the corrupted file.
+
+3. **Why Detection Failed**:
+   - The worker process did **not verify its output file** before signaling completion.
+   - The main process did **not validate files** before aggregation—it attempted to open all files blindly.
+
+### Solution: Modify the Script for Reliable Detection
+To ensure invalid worker files are detected early and the process stops cleanly, implement **two layers of defense**:
+
+#### 1. **Worker-Level Validation (Fail Fast)**
+Modify the worker function to **verify its output file** before exiting. If invalid, delete the file and raise an exception (so the main process knows it failed).
+
+```python:precompute_farm_layouts.py
+# Inside the worker function (e.g., optimize_farm_layout)
+def optimize_farm_layout(..., output_file):
+    try:
+        # ... [existing optimization code] ...
+        
+        # WRITE RESULTS TO HDF5
+        with h5py.File(output_file, 'w') as f:
+            # ... [write data] ...
+        
+        # CRITICAL: VALIDATE THE FILE BEFORE EXITING
+        if not h5py.is_hdf5(output_file):
+            os.remove(output_file)  # Clean up broken file
+            raise RuntimeError(f"Worker failed: Invalid HDF5 file {output_file}")
+        
+        return output_file  # Signal success to main process
+    
+    except Exception as e:
+        if os.path.exists(output_file):
+            os.remove(output_file)  # Cleanup on failure
+        raise  # Propagate exception to main process
+```
+
+**Why this works**:
+- `h5py.is_hdf5()` checks the HDF5 signature **before the worker exits**.
+- If invalid, the broken file is deleted, and an exception is raised (so the main process knows the task failed).
+- Prevents corrupted files from reaching the aggregation phase.
+
+---
+
+#### 2. **Main Process Validation (Final Safeguard)**
+Modify the aggregation loop to **validate each file** before reading. If any file is invalid, exit cleanly with an error message.
+
+```python:precompute_farm_layouts.py
+# After multiprocessing pool completes (around line 448 in your traceback)
+worker_files = [...]  # List of all expected worker output files
+
+# VALIDATE ALL FILES BEFORE AGGREGATION
+for worker_file in worker_files:
+    # Check existence
+    if not os.path.exists(worker_file):
+        logging.critical(f"MISSING WORKER FILE: {worker_file}")
+        sys.exit(1)
+    
+    # Check HDF5 validity
+    if not h5py.is_hdf5(worker_file):
+        logging.critical(f"INVALID HDF5 FILE: {worker_file} (signature missing)")
+        sys.exit(1)
+    
+    # Optional: Minimal read test (extra safety)
+    try:
+        with h5py.File(worker_file, 'r') as f:
+            assert 'results' in f, "Missing required 'results' dataset"
+    except Exception as e:
+        logging.critical(f"INVALID CONTENTS IN {worker_file}: {str(e)}")
+        sys.exit(1)
+
+# If all files pass, proceed with aggregation
+for worker_file in worker_files:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... [aggregation code] ...
+```
+
+**Why this works**:
+- **Early detection**: Files are checked **before** aggregation starts.
+- **Clean exit**: `sys.exit(1)` stops the process immediately with a clear error (no traceback).
+- **Recovery-friendly**: Valid files remain intact; you can fix the broken task and rerun only the missing work.
+
+---
+
+### Key Improvements
+1. **Worker-Level Checks**:
+   - Prevents broken files from being created in the first place.
+   - Ensures the progress counter only increments for **truly successful** tasks (fixing the `2999/3000` discrepancy).
+
+2. **Main Process Safeguards**:
+   - Catches rare edge cases (e.g., disk corruption after worker validation).
+   - Provides explicit error messages (e.g., `INVALID HDF5 FILE: worker_1234.h5`), making debugging trivial.
+
+3. **Recovery Workflow**:
+   - If a file fails validation:
+     - The main process exits cleanly **without** aggregating partial results.
+     - You can:
+       1. Inspect the failed task (using the logged filename).
+       2. Rerun **only the missing task** (e.g., `optimize_farm_layout(..., output_file="worker_1234.h5")`).
+       3. Resume aggregation once fixed.
+
+### Why This Solves Your Specific Error
+- The `OSError: file signature not found` occurs because a worker wrote an incomplete/corrupted file.
+- With these changes:
+  - The **worker** would have detected the invalid file during its `h5py.is_hdf5()` check and failed immediately.
+  - If the corruption happened *after* the worker validation (extremely rare), the **main process** would catch it during aggregation prep and exit cleanly.
+
+> 💡 **Pro Tip**: Add a `--recover` flag to your script that skips missing/invalid files during aggregation (for partial recovery). But for strict correctness (as required here), **fail fast** is the right approach.

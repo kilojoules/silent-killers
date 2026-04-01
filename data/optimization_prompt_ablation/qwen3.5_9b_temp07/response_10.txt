@@ -1,0 +1,120 @@
+### Diagnosis
+
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open an HDF5 file that is either:
+1.  **Corrupted**: The file header is missing or damaged.
+2.  **Incomplete**: The file was cut off mid-write (e.g., the process crashed or was killed while writing that specific worker file).
+3.  **Not an HDF5 file**: The file exists on disk, but it has the wrong extension (e.g., it's a text log or a partially created binary file) or was overwritten by something else.
+
+The traceback shows the failure occurred at `line 448` inside the `main()` function when calling `h5py.File(worker_file, 'r')`. This confirms the script successfully completed 2,999 optimizations but failed catastrophically when trying to load the **3,000th** worker file (likely corresponding to the final seed or the last batch).
+
+Because you are running parallel workers, it is highly probable that one specific worker process crashed during the *writing* phase of the last file, leaving a "stub" file on disk. When the main process (or the joining logic) tries to read this stub, `h5py` throws the signature error.
+
+### Solution Strategy
+
+To fix this reliably without suppressing errors, we must:
+1.  **Validate before opening**: Check the file's magic bytes (HDF5 signature) before attempting to open it.
+2.  **Fail Fast**: If validation fails, raise a descriptive error immediately and stop the script.
+3.  **Clean Exit**: Ensure the script does not continue processing if a required file is invalid.
+4.  **No Silent Recovery**: Do not try to guess the file size or use default values; let the crash happen so you can inspect the specific corrupted file.
+
+### Modified Script Snippet
+
+Assuming your script structure involves a loop iterating over worker files (likely in a multiprocessing context or a sequential join), here is how you should modify the file loading section around **line 448**.
+
+Replace the existing file opening logic with the following robust check:
+
+```python
+import h5py
+import os
+
+# Define the expected HDF5 magic signature (first 8 bytes)
+H5_SIGNATURE = b'\x89HDF\r\n\x1a\n'
+
+def validate_and_load_h5(filepath):
+    """
+    Validates the HDF5 signature and opens the file.
+    Raises a descriptive OSError if the file is invalid, missing, or corrupted.
+    """
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"Required worker file not found: {filepath}")
+
+    # Check file size to avoid false positives on empty files
+    if os.path.getsize(filepath) == 0:
+        raise ValueError(f"Worker file is empty (likely incomplete): {filepath}")
+
+    try:
+        # Read the first 8 bytes to verify the signature
+        with open(filepath, 'rb') as f:
+            header = f.read(8)
+            
+            if header != H5_SIGNATURE:
+                raise OSError(
+                    f"Invalid file signature in {filepath}. "
+                    f"Expected HDF5 start, got: {header.hex()}. "
+                    "File may be corrupted, truncated, or not an HDF5 file."
+                )
+        
+        # Only open the file after signature validation passes
+        with h5py.File(filepath, 'r') as h5_in:
+            # Optional: Verify it's an HDF5 file group/dataset structure if needed
+            # h5_in.info().print() 
+            
+            return h5_in
+            
+    except PermissionError as e:
+        raise PermissionError(f"Permission denied reading {filepath}: {e}") from e
+    except OSError as e:
+        # Re-raise with context to help diagnosis
+        raise OSError(f"Failed to read HDF5 file {filepath}: {e}") from e
+
+# --- Inside your main loop (around line 448) ---
+
+# Assuming 'worker_file' is your variable holding the path
+# Do NOT wrap this in a broad try/except that swallows the error.
+# Let the validation function raise the error so the process stops.
+
+try:
+    h5_in = validate_and_load_h5(worker_file)
+    
+    # ... Your existing logic to read/process data from h5_in ...
+    # e.g., data = h5_in['dataset_name'][:]
+    
+    # Perform your joining operation here
+    # result = join_data(...)
+    
+except Exception as e:
+    # CRITICAL: Do not catch generic errors and continue.
+    # Print the specific failure for diagnosis, then re-raise to stop the process cleanly.
+    import sys
+    import traceback
+    
+    print(f"\nFATAL ERROR: Process stopped due to invalid worker file.")
+    print(f"File: {worker_file}")
+    print(f"Error: {e}")
+    print("Traceback:")
+    traceback.print_exc()
+    
+    # Exit with non-zero code to indicate failure
+    sys.exit(1)
+```
+
+### Key Changes Explained
+
+1.  **Signature Validation**: Before calling `h5py.File`, we manually read the first 8 bytes of the file. If they don't match `b'\x89HDF\r\n\x1a\n'`, we know immediately that the file is not a valid HDF5 file (it's likely a truncated binary or a text file).
+2.  **Explicit Error Raising**: Instead of letting `h5py` throw a generic `OSError` deep in the C extension stack, we catch the low-level issue, wrap it in a clear message explaining *why* (e.g., "File truncated"), and re-raise it.
+3.  **Top-Level Exception Handling**: The `try...except` block surrounding the file load is designed to **stop** the program (`sys.exit(1)`). It prints the traceback so you can see exactly which `worker_file` caused the issue.
+4.  **No Silent Defaults**: As per your constraints, if `validate_and_load_h5` fails, the script does not substitute zeros or NaNs. It crashes immediately, preserving the integrity of the data verification process.
+
+### How to Recover Lost Data
+
+Once you run the script with this modification:
+1.  The script will stop at the exact file causing the issue.
+2.  It will print the filename (e.g., `farm_9_type_5_seed_49_worker.h5`).
+3.  Check that specific file:
+    *   `ls -lh <filename>`: Check if the file size is 0 or suspiciously small compared to others.
+    *   `file <filename>`: Confirm it says "data" or "HDF5", not "ASCII text" or "data file".
+4.  **Action**: Delete the corrupted file. Since the error happened at the very end (3000/3000), your previous 2,999 optimizations are likely safe. You can either:
+    *   Delete the bad file and re-run the script (it will likely skip or re-process that specific seed).
+    *   If the script supports resuming based on existing files, it might re-generate just that one worker file.
+
+This approach ensures the process stops cleanly, provides a clear diagnosis of the corrupted file, and adheres strictly to the "no silent suppression" rule.

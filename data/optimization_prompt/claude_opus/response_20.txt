@@ -1,0 +1,200 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted or incomplete. The error occurs when trying to open a worker file during the consolidation phase after all optimizations are complete. The repeated "130 possible points..." messages suggest a worker process may have gotten stuck or crashed while writing its output.
+
+Here's how to modify the script to handle this more robustly:
+
+```python
+def validate_hdf5_file(filepath):
+    """Validate that an HDF5 file can be opened and contains expected structure."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Check if file can be opened and has content
+            if len(f.keys()) == 0:
+                return False, "File is empty"
+            # You could add more validation here, e.g., check for expected datasets
+            return True, "Valid"
+    except Exception as e:
+        return False, str(e)
+
+def consolidate_results(worker_files, output_file, total_tasks):
+    """Consolidate results from worker files with validation and error recovery."""
+    consolidated_count = 0
+    failed_files = []
+    
+    # First, validate all worker files
+    logger.info("Validating worker files...")
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        if not is_valid:
+            logger.error(f"Worker file {worker_file} is invalid: {error_msg}")
+            failed_files.append(worker_file)
+    
+    if failed_files:
+        logger.warning(f"Found {len(failed_files)} corrupted worker files")
+        # Try to recover partial results from valid files
+        valid_files = [f for f in worker_files if f not in failed_files]
+        logger.info(f"Attempting to recover from {len(valid_files)} valid files")
+    else:
+        valid_files = worker_files
+    
+    # Consolidate valid files
+    with h5py.File(output_file, 'w') as h5_out:
+        for worker_file in valid_files:
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    for key in h5_in.keys():
+                        parts = key.split('_')
+                        if len(parts) == 4 and parts[0] == 'farm':
+                            # Copy the group
+                            h5_in.copy(key, h5_out)
+                            consolidated_count += 1
+            except Exception as e:
+                logger.error(f"Failed to process {worker_file}: {e}")
+                continue
+    
+    logger.info(f"Consolidated {consolidated_count}/{total_tasks} results")
+    
+    if consolidated_count < total_tasks:
+        # Identify missing tasks
+        missing_tasks = []
+        for farm_id in range(10):
+            for farm_type in range(6):
+                for seed in range(50):  # Adjust based on your seed count
+                    key = f'farm_{farm_id}_{farm_type}_{seed}'
+                    with h5py.File(output_file, 'r') as h5_check:
+                        if key not in h5_check:
+                            missing_tasks.append((farm_id, farm_type, seed))
+        
+        logger.warning(f"Missing {len(missing_tasks)} tasks")
+        # Save missing tasks for potential re-run
+        with open('missing_tasks.json', 'w') as f:
+            json.dump(missing_tasks, f)
+    
+    return consolidated_count, failed_files
+
+def worker_with_validation(worker_id, task_queue, result_queue, shared_data, output_dir):
+    """Enhanced worker with periodic file validation."""
+    worker_file = os.path.join(output_dir, f'worker_{worker_id}.h5')
+    completed_count = 0
+    
+    while True:
+        try:
+            task = task_queue.get(timeout=5)
+            if task is None:
+                break
+            
+            farm_id, farm_type, seed = task
+            # ... optimization code ...
+            
+            # After writing result, validate the file periodically
+            completed_count += 1
+            if completed_count % 10 == 0:  # Validate every 10 writes
+                is_valid, _ = validate_hdf5_file(worker_file)
+                if not is_valid:
+                    logger.error(f"Worker {worker_id} file corruption detected!")
+                    result_queue.put(('error', worker_id, f'File corruption after {completed_count} tasks'))
+                    break
+            
+            result_queue.put(('success', farm_id, farm_type, seed))
+            
+        except Exception as e:
+            logger.error(f"Worker {worker_id} error: {e}")
+            result_queue.put(('error', worker_id, str(e)))
+
+def main():
+    # ... existing setup code ...
+    
+    # Monitor for worker errors during processing
+    error_count = 0
+    max_errors = 5  # Stop if too many errors
+    
+    with tqdm(total=total_tasks, desc="Optimizing layouts") as pbar:
+        completed_count = 0
+        while completed_count < total_tasks:
+            try:
+                result = result_queue.get(timeout=60)  # Increase timeout
+                if result[0] == 'success':
+                    completed_count += 1
+                    pbar.update(1)
+                elif result[0] == 'error':
+                    error_count += 1
+                    logger.error(f"Worker error: {result}")
+                    if error_count >= max_errors:
+                        logger.error("Too many errors, stopping...")
+                        # Signal workers to stop
+                        for _ in range(num_workers):
+                            task_queue.put(None)
+                        break
+            except queue.Empty:
+                logger.warning("No results received for 60 seconds")
+                # Could add additional checks here
+    
+    # ... existing cleanup code ...
+    
+    # Enhanced consolidation with error recovery
+    try:
+        consolidated, failed = consolidate_results(worker_files, output_file, total_tasks)
+        
+        if failed:
+            logger.error(f"Failed to consolidate from {len(failed)} files")
+            # Keep the partial results
+            shutil.copy(output_file, output_file.replace('.h5', '_partial.h5'))
+            logger.info(f"Partial results saved to {output_file.replace('.h5', '_partial.h5')}")
+    except Exception as e:
+        logger.error(f"Consolidation failed: {e}")
+        # Try to save individual worker files
+        backup_dir = os.path.join(output_dir, 'backup')
+        os.makedirs(backup_dir, exist_ok=True)
+        for wf in worker_files:
+            if os.path.exists(wf):
+                shutil.copy(wf, backup_dir)
+        logger.info(f"Worker files backed up to {backup_dir}")
+```
+
+To recover your existing data:
+
+```python
+def recover_partial_results(output_dir):
+    """Attempt to recover results from existing worker files."""
+    worker_files = glob.glob(os.path.join(output_dir, 'worker_*.h5'))
+    
+    recovered_data = {}
+    for worker_file in worker_files:
+        logger.info(f"Checking {worker_file}...")
+        is_valid, msg = validate_hdf5_file(worker_file)
+        
+        if is_valid:
+            try:
+                with h5py.File(worker_file, 'r') as f:
+                    for key in f.keys():
+                        if key not in recovered_data:
+                            # Extract the data you need
+                            recovered_data[key] = f[key][:]
+                            logger.info(f"Recovered {key}")
+            except Exception as e:
+                logger.error(f"Failed to read {worker_file}: {e}")
+        else:
+            logger.error(f"Skipping invalid file {worker_file}: {msg}")
+    
+    # Save recovered data
+    if recovered_data:
+        recovery_file = os.path.join(output_dir, 'recovered_results.h5')
+        with h5py.File(recovery_file, 'w') as f:
+            for key, data in recovered_data.items():
+                f.create_dataset(key, data=data)
+        logger.info(f"Recovered {len(recovered_data)} results to {recovery_file}")
+    
+    return recovered_data
+
+# Run recovery on your existing files
+if __name__ == "__main__":
+    recover_partial_results("path/to/your/output/dir")
+```
+
+Key improvements:
+1. **File validation** before and during processing
+2. **Error monitoring** with thresholds to stop gracefully
+3. **Partial result recovery** from valid worker files
+4. **Missing task identification** for targeted re-runs
+5. **Backup mechanisms** to preserve any salvageable data
+
+This should help you recover the 2999 successful optimizations and identify exactly which task failed.

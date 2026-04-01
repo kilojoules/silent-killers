@@ -1,0 +1,197 @@
+# Diagnosis
+
+The issue is clear: **One or more worker-generated HDF5 files are corrupted** (file signature not found = incomplete/truncated file). This happens when:
+
+1. A worker process crashed/was killed mid-write
+2. The file wasn't properly flushed to disk
+3. The joining operation tried to read an incomplete file
+
+The script completed 2999/3000 optimizations but failed when trying to read back a corrupted worker file during the join phase.
+
+---
+
+# Solution: Add Robust File Validation
+
+Here's a modified script that detects and handles corrupted files:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_h5_file(filepath, max_retries=3):
+    """
+    Validate HDF5 file integrity with retry logic.
+    
+    Returns:
+        tuple: (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    # Try to open and read file structure
+    for attempt in range(max_retries):
+        try:
+            with h5py.File(filepath, 'r') as f:
+                # Verify basic structure
+                if len(f.keys()) == 0:
+                    return False, f"File has no datasets: {filepath}"
+                # Try to access first dataset to ensure readability
+                first_key = list(f.keys())[0]
+                _ = f[first_key][:]
+            return True, None
+        except (OSError, ValueError, RuntimeError) as e:
+            if attempt < max_retries - 1:
+                logger.warning(f"Validation attempt {attempt+1} failed for {filepath}, retrying...")
+                continue
+            return False, f"File is corrupted: {str(e)}"
+    
+    return False, "Unknown validation error"
+
+def safe_read_worker_file(worker_file):
+    """
+    Safely read worker file with validation.
+    
+    Raises:
+        RuntimeError: If file is invalid
+    """
+    is_valid, error_msg = validate_h5_file(worker_file)
+    
+    if not is_valid:
+        logger.error(f"INVALID WORKER FILE: {worker_file}")
+        logger.error(f"Reason: {error_msg}")
+        raise RuntimeError(f"Cannot proceed with corrupted file: {worker_file}")
+    
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            return {key: h5_in[key][()] for key in h5_in.keys()}
+    except Exception as e:
+        logger.error(f"Failed to read validated file {worker_file}: {e}")
+        raise
+
+def main():
+    # ... your existing code ...
+    
+    # MODIFIED: Join phase with validation
+    logger.info("Starting join phase with file validation...")
+    
+    worker_files = sorted(Path(worker_dir).glob("worker_*.h5"))
+    
+    if not worker_files:
+        logger.error("No worker files found!")
+        return False
+    
+    logger.info(f"Found {len(worker_files)} worker files to merge")
+    
+    # Validate ALL files before attempting to read
+    corrupted_files = []
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_h5_file(str(worker_file))
+        if not is_valid:
+            corrupted_files.append((str(worker_file), error_msg))
+            logger.error(f"✗ {worker_file.name}: {error_msg}")
+        else:
+            logger.info(f"✓ {worker_file.name}: Valid")
+    
+    # Stop if ANY files are corrupted
+    if corrupted_files:
+        logger.critical(f"\n{'='*60}")
+        logger.critical(f"FATAL: {len(corrupted_files)} corrupted worker file(s) detected!")
+        logger.critical(f"{'='*60}")
+        for filepath, error in corrupted_files:
+            logger.critical(f"  - {filepath}")
+            logger.critical(f"    Reason: {error}")
+        logger.critical(f"\nRecovery options:")
+        logger.critical(f"  1. Rerun failed optimizations")
+        logger.critical(f"  2. Delete corrupted files and restart from checkpoint")
+        logger.critical(f"  3. Check available backup files in: {worker_dir}")
+        return False
+    
+    # Now safely read all files
+    logger.info("All files validated. Proceeding with merge...")
+    
+    for worker_file in worker_files:
+        try:
+            worker_data = safe_read_worker_file(str(worker_file))
+            # ... merge logic ...
+        except RuntimeError as e:
+            logger.critical(f"Failed during merge: {e}")
+            return False
+    
+    logger.info("Join phase completed successfully!")
+    return True
+
+if __name__ == "__main__":
+    success = main()
+    if not success:
+        exit(1)
+```
+
+---
+
+# Additional Safeguards
+
+Add these to your worker process:
+
+```python
+def safe_worker_write(output_file, data_dict):
+    """
+    Write worker data with integrity checks.
+    """
+    import tempfile
+    import shutil
+    
+    # Write to temporary file first
+    temp_file = output_file + ".tmp"
+    
+    try:
+        with h5py.File(temp_file, 'w') as f:
+            for key, value in data_dict.items():
+                f.create_dataset(key, data=value)
+        
+        # Validate before moving
+        is_valid, error = validate_h5_file(temp_file)
+        if not is_valid:
+            raise RuntimeError(f"Temp file validation failed: {error}")
+        
+        # Atomic move
+        shutil.move(temp_file, output_file)
+        logger.info(f"Successfully wrote {output_file}")
+        
+    except Exception as e:
+        logger.error(f"Failed to write {output_file}: {e}")
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
+```
+
+---
+
+# For Your Current Situation
+
+1. **Check which files are corrupted:**
+   ```bash
+   python -c "
+   from pathlib import Path
+   import h5py
+   
+   for f in sorted(Path('worker_files').glob('*.h5')):
+       try:
+           h5py.File(f, 'r').close()
+           print(f'✓ {f.name}')
+       except:
+           print(f'✗ {f.name} CORRUPTED')
+   "
+   ```
+
+2. **Backup good files, delete corrupted ones**
+
+3. **Rerun only the missing optimizations** with checkpoint resumption
+
+This ensures clean failure detection and prevents silent data loss.

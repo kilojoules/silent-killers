@@ -1,0 +1,102 @@
+### Diagnosis of the Issue
+The error occurs during the **result aggregation phase** after all worker processes have completed their tasks (as indicated by the progress bar reaching 100%). The main process attempts to read worker result files (HDF5 format) but encounters an **invalid/corrupted HDF5 file**:
+```python
+OSError: Unable to synchronously open file (file signature not found)
+```
+
+#### Root Cause:
+1. **Worker file corruption**: One of the worker processes likely crashed or was terminated prematurely **after reporting success** but **before fully writing/closing its HDF5 file**. This leaves a partially written/corrupted file.
+2. **Lack of validation during aggregation**: The main process assumes all worker files are valid HDF5 files and attempts to open them without error handling. When it hits the corrupted file, it crashes with an unhandled `OSError`.
+3. **Misleading success count**: The log `INFO:main:Completed 2999/3000 optimizations successfully` suggests the main process counted worker completions (e.g., via exit codes), but **this does not guarantee file validity**. A worker can report "success" while its output file is corrupted.
+
+#### Why This Happens:
+- Parallel worker processes may finish tasks but fail during final file writes (e.g., disk full, race conditions, or silent crashes).
+- HDF5 files require proper closing; abrupt termination corrupts the file header (causing "file signature not found").
+- The current script only checks if workers *started* successfully, not if their output files are *valid*.
+
+---
+
+### Solution: Modify the Script to Detect Invalid Files
+Add **robust file validation** during the aggregation phase. If any worker file is invalid, the process should:
+1. Log a clear error identifying the problematic file.
+2. Terminate immediately (to avoid partial/invalid results).
+3. Exit with a non-zero status code for automation pipelines.
+
+#### Key Changes Required:
+1. **Validate every worker file** before processing.
+2. **Catch HDF5-specific errors** (not just `OSError`).
+3. **Fail fast** on the first invalid file.
+
+#### Modified Code Snippet:
+Locate the aggregation loop (where worker files are read) and wrap it with validation. Here's the critical fix:
+
+```python
+import sys
+import logging
+import h5py  # Ensure this is imported
+
+# ... [existing code] ...
+
+def validate_worker_file(file_path: str) -> bool:
+    """Check if a worker file is a valid HDF5 file with expected structure."""
+    try:
+        with h5py.File(file_path, 'r') as f:
+            # Check for REQUIRED datasets/groups (customize as needed)
+            assert 'layout' in f, "Missing 'layout' dataset"
+            assert 'score' in f, "Missing 'score' dataset"
+            # Add more checks if needed (e.g., data shapes)
+        return True
+    except (OSError, IOError, RuntimeError, KeyError, AssertionError) as e:
+        logging.error(f"INVALID WORKER FILE: {file_path} | Reason: {str(e)}")
+        return False
+
+def main():
+    # ... [existing worker launch code] ...
+    
+    # AFTER workers complete, validate and aggregate results
+    valid_results = []
+    worker_files = [f"worker_{i}.h5" for i in range(total_tasks)]  # Adjust as needed
+    
+    for file_path in worker_files:
+        if not validate_worker_file(file_path):
+            logging.critical("Aborting: Invalid worker file detected. Results are unreliable.")
+            sys.exit(1)  # Fail immediately
+        
+        # If valid, process the file
+        with h5py.File(file_path, 'r') as f:
+            result = {
+                "layout": f["layout"][:],
+                "score": f["score"][()],
+                # ... other data ...
+            }
+            valid_results.append(result)
+    
+    # Proceed only if ALL files are valid
+    logging.info(f"Successfully aggregated {len(valid_results)}/{total_tasks} valid results")
+    # ... [save combined results] ...
+```
+
+#### Why This Works:
+1. **Explicit validation**:
+   - Uses `h5py.File` in a `try` block to catch HDF5-specific errors (`OSError`, `RuntimeError`).
+   - Adds **structural checks** (e.g., required datasets like `'layout'` and `'score'`) to catch "valid HDF5 but missing data" cases.
+2. **Fail-fast behavior**:
+   - Exits immediately on the first invalid file (`sys.exit(1)`), preventing partial results.
+   - Clear error logs pinpoint the corrupted file (e.g., `INVALID WORKER FILE: worker_2999.h5`).
+3. **Reliable detection**:
+   - Catches all HDF5 corruption scenarios (signature errors, missing datasets, I/O failures).
+   - Works even if the file exists but is truncated/corrupted.
+
+---
+
+### Critical Notes for Implementation
+1. **Adjust structural checks** in `validate_worker_file()` to match your HDF5 schema (e.g., required datasets/groups).
+2. **Do NOT skip validation** – even if workers report "success", their files may be corrupted.
+3. **Recovery tip**: If this error occurs:
+   - Inspect the logged invalid file (e.g., `h5dump worker_2999.h5`).
+   - Re-run **only the failed task** (using the same seed/farm parameters) to regenerate the file.
+4. **Prevention for future runs**:
+   - Use `h5py`'s `swmr=True` mode for safer parallel writes (if supported).
+   - Implement worker-side file validation before reporting "success".
+
+> ✅ **Result**: The script now **reliably detects invalid files** during aggregation and **exits cleanly** with actionable logs, preventing silent data corruption. No partial results are saved, ensuring output integrity.

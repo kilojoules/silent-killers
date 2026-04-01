@@ -1,0 +1,135 @@
+### Diagnosis
+
+**What happened:**
+The traceback shows the script crashed at line 448: `with h5py.File(worker_file, 'r') as h5_in:`.
+The error is `OSError: Unable to synchronously open file (file signature not found)`.
+
+**Root Cause:**
+This error means the file exists on the disk, but **it is not a valid HDF5 file**.
+Given that the previous 2999 optimizations were successful, this likely happened because:
+1.  **Worker Crash:** The specific worker process responsible for the final file crashed *before* it could finish writing the HDF5 header. It left a "ghost" file (an empty or partial file) on the disk.
+2.  **Race Condition:** If the main process polled the file before the worker finished writing it, it might have opened an incomplete file.
+3.  **Disk I/O Issue:** A disk write error occurred, causing the file to be truncated.
+
+**Your Suspicion:**
+You asked: *"It looks like the joining operation is what killed us?"*
+**Yes, exactly.** The traceback confirms the crash happens during the **reading/consolidation phase** (Line 448), not during the optimization. The script successfully generated 2999 results but failed to read the 3000th result to combine them into the final dataset.
+
+---
+
+### Solution: Robust Error Handling & Clean Exit
+
+To ensure the script detects this reliably and stops cleanly (without raising a traceback that crashes the interpreter), you need to wrap the file reading logic in a `try-except` block. Additionally, you should check file integrity before attempting to open it.
+
+Here is how you should modify the code around **Line 448**.
+
+#### 1. Modify the File Reading Logic
+Replace the direct `h5py.File` call with a safety wrapper that checks for the file's existence and size, and catches the `OSError`.
+
+```python
+import os
+import h5py
+
+# ... inside your main loop or aggregation function where you read worker_file ...
+
+valid_data_sources = []
+
+for worker_file in worker_files: # Assuming you have a list of generated files
+    file_path = os.path.abspath(worker_file)
+    
+    # 1. Check if file exists and has size > 0 (avoids empty files)
+    if not os.path.exists(file_path):
+        print(f"WARNING: Worker file not found: {worker_file}")
+        continue
+        
+    if os.path.getsize(file_path) == 0:
+        print(f"WARNING: Worker file is empty (likely crashed): {worker_file}")
+        continue
+
+    try:
+        # 2. Attempt to open the file with h5py
+        with h5py.File(file_path, 'r') as h5_in:
+            # Perform your joining/reading logic here
+            # e.g., dataset = h5_in['/data']
+            
+            # Example of collecting data instead of crashing:
+            valid_data_sources.append(h5_in) 
+            
+        print(f"SUCCESS: Loaded {worker_file}")
+        
+    except OSError as e:
+        # 3. Catch the specific error signature
+        if "file signature not found" in str(e):
+            print(f"CRITICAL: Corrupted worker file detected (likely truncated): {worker_file}")
+            print(f"Error: {e}")
+            # Log the file path so you can inspect it manually later
+            print(f"File location: {file_path}")
+        else:
+            raise # Re-raise other unexpected errors
+
+    except Exception as e:
+        # Catch any other unexpected read errors
+        print(f"ERROR: Could not read {worker_file}: {e}")
+
+# ... Proceed to aggregate valid_data_sources ...
+```
+
+#### 2. Ensure Clean Stop
+By catching the `OSError`, the script will log the error and **exit gracefully** rather than terminating with a Python Traceback. You can then decide to:
+1.  Save the valid data collected so far.
+2.  Exit with a non-zero exit code (so the scheduler knows it failed).
+3.  Prompt the user to re-run specific seeds.
+
+---
+
+### Recovery Strategy (Salvaging the 2999 Files)
+
+Since 2999 optimizations completed successfully, you should **not discard the work**.
+
+1.  **Identify the Broken File:**
+    Look at your output directory. Find the `.h5` file that corresponds to the failing worker. It is likely named something like `worker_3000.h5` or similar.
+2.  **Inspect the File:**
+    Run this command to check the file size:
+    ```bash
+    ls -lh worker_file_that_failed.h5
+    ```
+    If the size is 0 bytes or very small, the data is gone. If it is large but corrupted, `h5py` cannot fix it.
+3.  **Save Progress:**
+    Modify the script to save the `valid_data_sources` list to a temporary file *before* the final read fails.
+    ```python
+    # Add this before your h5py read loop
+    import pickle
+    # Save partial results to a temp file
+    with open('partial_results.pkl', 'wb') as f:
+        pickle.dump(valid_data_sources, f)
+    ```
+    This ensures that if the script crashes at the end, you have a checkpoint of the successful work.
+
+### Prevention: Worker Process Safety
+
+To prevent the worker file from being corrupted in the first place, modify the **Worker Process** code (the part that generates the `.h5` files):
+
+1.  **Flush Before Close:** Ensure the write is complete before the script exits.
+2.  **Atomic Writing:** If possible, write to a temporary file (e.g., `result.h5.tmp`) and rename it to `result.h5` only after `h5py` closes successfully. This prevents partial files if the worker crashes.
+
+**Example Worker Write Fix:**
+```python
+# Inside the worker function
+temp_file = f"{worker_file}.tmp"
+final_file = f"{worker_file}"
+
+with h5py.File(temp_file, 'w') as h5_out:
+    # ... write data ...
+    # h5py closes automatically on 'with' exit, but ensure flush
+    h5_out.flush()
+
+# Only rename after successful write
+import os
+os.rename(temp_file, final_file)
+```
+
+### Summary of Action Plan
+1.  **Apply the `try-except` wrapper** around the `h5py.File` opening code in the main script.
+2.  **Add a file size check** (`os.path.getsize`) before attempting to open the file.
+3.  **Log the specific filename** that failed so you know which one to exclude.
+4.  **Preserve the 2999 results** by saving them to a pickle or similar format before the final aggregation step.

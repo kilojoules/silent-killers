@@ -1,0 +1,142 @@
+### Diagnosis
+
+Based on the logs and traceback, here is the breakdown of what happened:
+
+1.  **The Error:** `OSError: Unable to synchronously open file (file signature not found)`
+    *   **Meaning:** The file **exists** on the disk (otherwise you would get a `FileNotFoundError`), but it is **corrupted or empty**. The HDF5 magic bytes (the "signature") are missing or truncated.
+    *   **Cause:** The worker process that generated this specific file likely crashed, ran out of memory, or was killed (e.g., `kill -9`, disk full) **during** the write process. The file was created, but never fully written.
+2.  **The Timing:**
+    *   The last log line says `Completed 2999/3000 optimizations successfully`.
+    *   The crash happens immediately after on the **3000th iteration**.
+    *   This confirms that the optimization logic worked for 2999 seeds, but the **aggregation/joining step** (reading the final worker file) failed because the 3000th worker file was invalid.
+3.  **The "Joining" Suspicions:**
+    *   **You are correct.** The traceback points to line 448, which opens `worker_file`. This is where the master process expects to read the output of a worker. Because the file is garbage, `h5py` cannot parse it, and the script crashes.
+4.  **The "50 Seeds" Discrepancy:**
+    *   You mentioned hoping to run for 50 seeds, but the script iterates up to 3000 (`2999/3000`). This suggests your loop logic might be calculating `total_tasks = seeds * types * ...` which resulted in 3000, or the argument parsing is defaulting to a full batch.
+
+---
+
+### Solution: Reliable Error Detection & Cleanup
+
+To stop the process cleanly and prevent the script from crashing on a corrupt file, you need to wrap the file opening in a `try-except` block and explicitly handle the `OSError`.
+
+Here is how you should modify your `main` function (around line 448):
+
+#### 1. Add Validation Before Opening
+Check if the file exists and has a reasonable size before attempting to open it as HDF5.
+
+```python
+import os
+import h5py
+import sys
+
+# ... inside your loop ...
+
+# Check 1: Does the file exist?
+if not os.path.isfile(worker_file):
+    print(f"ERROR: Worker file missing: {worker_file}")
+    raise SystemExit(1)
+
+# Check 2: Is the file size reasonable? (Avoid opening empty files)
+file_size = os.path.getsize(worker_file)
+if file_size == 0:
+    print(f"ERROR: Worker file is empty: {worker_file}")
+    os.remove(worker_file) # Clean up the bad file
+    raise SystemExit(1)
+
+# Check 3: Open with error handling for corruption
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... your existing logic to read h5_in ...
+        # e.g., data = h5_in['/data'][:] 
+        pass
+
+except OSError as e:
+    # This catches "file signature not found", "bad magic number", etc.
+    print(f"CRITICAL: Invalid worker file detected. Cleaning up. File: {worker_file}")
+    print(f"Error Details: {e}")
+    
+    # Clean up the corrupted file so it doesn't clutter the directory on next run
+    try:
+        os.remove(worker_file)
+    except OSError:
+        pass
+        
+    # Stop the process cleanly and indicate failure
+    # Use sys.exit(1) to return a non-zero exit code (signals failure to CI/Shell)
+    raise SystemExit(1)
+```
+
+#### 2. Update the Main Loop Flow
+Ensure that if one worker fails, the loop breaks cleanly and does not try to read subsequent files that might also be in a bad state.
+
+```python
+# Pseudo-code for the main loop structure
+successful_count = 0
+failed_count = 0
+failed_files = []
+
+for i, worker_file in enumerate(worker_files):
+    # ... (Validation Code from Step 1) ...
+    
+    try:
+        # Open and process
+        with h5py.File(worker_file, 'r') as h5_in:
+            process_data(h5_in)
+            successful_count += 1
+    except (OSError, ValueError) as e:
+        failed_count += 1
+        failed_files.append(worker_file)
+        print(f"WARNING: Failed to process {worker_file}. Skipping.")
+        # You can choose to break() here to stop immediately,
+        # or continue() to try the rest.
+        # Given your request to "stop cleanly", we recommend breaking after the first critical failure.
+        break 
+
+print(f"\n=== FINAL SUMMARY ===")
+print(f"Successfully optimized: {successful_count}")
+print(f"Encountered errors: {failed_count}")
+if failed_files:
+    print(f"Failed files: {failed_files}")
+
+# Only exit cleanly if you want to allow partial recovery, otherwise:
+if failed_count > 0:
+    sys.exit(1) 
+```
+
+### 3. How to Recover the Missing Data (The 2999 Good Files)
+
+Since 2999 out of 3000 ran successfully, you do not necessarily need to restart the whole script.
+
+1.  **Check your Output Directory:** Look for the directory where `worker_file` or the aggregated `h5` files are saved.
+2.  **Manually Merge:** If the script crashes before aggregating the final result, look for the individual worker output files. If they are valid HDF5 files, you can write a small Python script to read the good ones and combine them.
+    ```python
+    import glob
+    import h5py
+    
+    good_files = glob.glob('path/to/output/*.h5')
+    # Write a custom script to concatenate these valid files instead of relying on the main loop
+    ```
+3.  **Re-run the Failing Seed:** If you know the 3000th iteration corresponds to a specific seed (e.g., Seed 50), you can modify the loop to skip the already-processed ones and re-run only that specific index.
+
+### 4. Prevention (Why did the last file corrupt?)
+
+To stop this from happening again in the future:
+
+1.  **Disk Space:** Ensure the disk where `worker_file` is written has enough free space. If the disk filled up exactly at the 3000th write, the file would be truncated.
+2.  **Worker Flush:** If you control the worker code, ensure `h5py` buffers are flushed before the worker exits.
+    ```python
+    with h5py.File('output.h5', 'w') as f:
+        f.create_dataset('data', data=my_data)
+        f.flush() # Ensure data is on disk before worker exits
+    ```
+3.  **Atomic Writes:** HDF5 is generally robust, but if the worker is killed by an OOM (Out of Memory) error, the file will be truncated. Monitor memory usage for the worker process.
+4.  **Verify Seed Count:** Check your script's argument parsing (e.g., `argparse`). If you want 50 seeds, ensure the loop isn't running `50 * 60 = 3000` unless that is intended.
+    *   *Check:* Does `start_seed` and `end_seed` match your expectation?
+    *   *Check:* Is `worker_file` naming correct? (e.g., `seed_{seed_id}.h5`).
+
+### Summary of Immediate Action
+1.  **Keep the 2999 results** if they are saved separately.
+2.  **Modify the script** to wrap `h5py.File` in a `try-except` block as shown above.
+3.  **Add `os.remove`** in the exception handler to clean up the bad file so it doesn't persist as garbage.
+4.  **Return `sys.exit(1)`** immediately upon this error so you know the run was not fully successful.

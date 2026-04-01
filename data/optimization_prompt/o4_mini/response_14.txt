@@ -1,0 +1,95 @@
+What actually happened here is that one of your 3 000 “worker” HDF5 files was never written correctly (it’s zero‐length or truncated) so at the very end your “join” step blows up with  
+
+  OSError: Unable to synchronously open file (file signature not found)
+
+Unfortunately you only try to open every single worker file in one big loop at the end, so you only discover the bad file after ∼9 h of computation.
+
+You have essentially two ways to fail fast and cleanly:
+
+ 1.  Let the worker process raise an exception if it fails to write a *valid* HDF5, and catch that in the parent so you terminate the Pool immediately.  
+ 2.  Keep your current write‐then‐read‐all approach, but *verify* each file as soon as it lands (or before you read it) and exit as soon as you see a bad one.  
+
+Below are sketch modifications for both strategies.
+
+1) Fail‐fast inside multiprocessing.Pool  
+--------------------------------------------------------  
+Instead of
+
+    pool = Pool(processes=N)
+    for seed in seeds:
+        pool.apply_async(worker, args=(seed,))
+    pool.close()
+    pool.join()
+
+do something like
+
+    import sys, logging
+    from multiprocessing import Pool
+
+    def err_cb(e):
+        logging.exception("Worker crashed, terminating early")
+        pool.terminate()
+        sys.exit(1)
+
+    pool = Pool(processes=N)
+    for seed in seeds:
+        pool.apply_async(
+            worker, 
+            args=(seed,),
+            error_callback=err_cb
+        )
+    pool.close()
+    pool.join()
+
+and in your `worker(seed)` wrap all your HDF5‐writing code in a try/except that *re‐raises* on any write/flush problem.  That way if any worker’s HDF5 write fails (or your final integrity check in the worker fails—see next point) the parent will immediately get an error and shutdown the pool.
+
+Inside the worker you can also do a quick local check of the file you just wrote:
+
+    def worker(seed):
+        tmp = f"layout_{seed}.tmp.h5"
+        out = f"layout_{seed}.h5"
+        with h5py.File(tmp, "w") as f:
+            …  # your write logic
+            f.flush()
+            f.id.sync()   # make sure everything is on disk
+
+        # Quick on‐disk signature test
+        if not h5py.is_hdf5(tmp):
+            raise RuntimeError(f"Bad HDF5 file for seed {seed}")
+
+        os.rename(tmp, out)
+        return out
+
+By writing to a `.tmp.h5` and only *renaming* into place if it passes `h5py.is_hdf5`, you guarantee that if anyone sees `layout_{seed}.h5` it is a *valid* HDF5.
+
+2) Post‐hoc checking just before your join  
+--------------------------------------------------------  
+If you still want to produce 3 000 files then read them all at the end, you can at least fail fast in that loop:
+
+    import sys, logging
+    import h5py, os
+
+    for i, worker_file in enumerate(sorted(worker_files), 1):
+        if not os.path.exists(worker_file):
+            logging.error(f"{worker_file} is missing—aborting.")
+            sys.exit(1)
+        if not h5py.is_hdf5(worker_file):
+            logging.error(f"{worker_file} is not a valid HDF5—aborting.")
+            sys.exit(1)
+        try:
+            with h5py.File(worker_file, "r") as h5in:
+                …  # do your aggregation
+        except OSError as e:
+            logging.exception(f"Failed to open {worker_file}: {e}")
+            sys.exit(1)
+        logging.info(f"Joined {i}/{len(worker_files)}")
+
+That way if file 2999 is gone or corrupted, you’ll catch it on file #2999 instead of waiting to hit the very last one at #3000.
+
+General Recommendations  
+— Write to a temporary file and rename on success to prevent half‐written files showing up.  
+— In the worker, do a small integrity check (e.g. `h5py.is_hdf5()`) before returning success.  
+— If you use `apply_async`, always supply an `error_callback` that terminates the pool and exits.  
+— If you use `concurrent.futures.ProcessPoolExecutor`, consume results via `as_completed()` and wrap `future.result()` in a try/except to shut down early.
+
+With one of these patterns you’ll detect a bad HDF5 as soon as it occurs (or as soon as that worker finishes), terminate everything cleanly, and avoid 9 hours of wasted CPU.

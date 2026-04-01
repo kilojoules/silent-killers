@@ -1,0 +1,200 @@
+# Diagnosis
+
+The issue is clear: **A worker process created a corrupted/incomplete HDF5 file**. The error "file signature not found" means the file was either:
+1. Not fully written before the process ended
+2. Interrupted mid-write
+3. Created but never populated
+
+The problem occurs **after all 3000 optimizations complete** but **during the final aggregation step** when the main process tries to read worker files. This suggests a worker process crashed or was killed while writing its results.
+
+---
+
+# Solution: Robust Worker File Validation
+
+Here's how to modify your script to detect and handle invalid files:
+
+```python
+import h5py
+import os
+from pathlib import Path
+import logging
+
+logger = logging.getLogger(__name__)
+
+def validate_h5_file(filepath, max_retries=3):
+    """
+    Validate that an HDF5 file is readable and not corrupted.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty (0 bytes): {filepath}"
+    
+    for attempt in range(max_retries):
+        try:
+            with h5py.File(filepath, 'r') as f:
+                # Try to access the file structure
+                _ = list(f.keys())
+            return True, None
+        except (OSError, RuntimeError) as e:
+            if attempt < max_retries - 1:
+                logger.warning(f"Attempt {attempt+1}/{max_retries} failed for {filepath}: {e}")
+                time.sleep(1)  # Brief delay before retry
+            else:
+                return False, f"HDF5 corruption detected: {str(e)}"
+    
+    return False, "Unknown validation error"
+
+def safe_read_worker_file(worker_file, timeout=30):
+    """
+    Safely read a worker file with validation and timeout.
+    """
+    is_valid, error_msg = validate_h5_file(worker_file)
+    
+    if not is_valid:
+        logger.error(f"Invalid worker file: {error_msg}")
+        return None
+    
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Load your data here
+            data = {key: h5_in[key][()] for key in h5_in.keys()}
+        return data
+    except Exception as e:
+        logger.error(f"Failed to read validated file {worker_file}: {e}")
+        return None
+
+# In your main aggregation loop:
+def main():
+    # ... your optimization code ...
+    
+    logger.info("Starting aggregation phase...")
+    failed_workers = []
+    successful_workers = []
+    
+    for worker_file in worker_files:
+        logger.info(f"Processing {worker_file}...")
+        
+        # Validate before reading
+        is_valid, error_msg = validate_h5_file(worker_file)
+        if not is_valid:
+            logger.error(f"❌ INVALID WORKER FILE: {error_msg}")
+            failed_workers.append((worker_file, error_msg))
+            continue
+        
+        # Safe read
+        data = safe_read_worker_file(worker_file)
+        if data is None:
+            logger.error(f"❌ FAILED TO READ: {worker_file}")
+            failed_workers.append((worker_file, "Read failed"))
+            continue
+        
+        # Process data
+        try:
+            # your aggregation logic here
+            successful_workers.append(worker_file)
+        except Exception as e:
+            logger.error(f"❌ PROCESSING FAILED: {worker_file}: {e}")
+            failed_workers.append((worker_file, str(e)))
+    
+    # Report and handle failures
+    if failed_workers:
+        logger.error(f"\n{'='*60}")
+        logger.error(f"AGGREGATION INCOMPLETE: {len(failed_workers)} worker files failed")
+        logger.error(f"{'='*60}")
+        for worker_file, error in failed_workers:
+            logger.error(f"  - {worker_file}: {error}")
+        
+        # Option 1: Exit with error
+        raise RuntimeError(f"Cannot continue: {len(failed_workers)} corrupted worker files")
+        
+        # Option 2: Continue with partial results (if acceptable)
+        # logger.warning(f"Continuing with {len(successful_workers)} valid results...")
+    
+    logger.info(f"✓ Successfully processed {len(successful_workers)} worker files")
+```
+
+---
+
+# Prevention: Make Workers More Robust
+
+Modify your worker process to ensure clean writes:
+
+```python
+def worker_process(task_id, output_file):
+    """Worker that safely writes results"""
+    temp_file = f"{output_file}.tmp"
+    
+    try:
+        # Do optimization work
+        results = run_optimization(task_id)
+        
+        # Write to temporary file first
+        with h5py.File(temp_file, 'w') as f:
+            for key, value in results.items():
+                f.create_dataset(key, data=value)
+        
+        # Verify temp file before renaming
+        is_valid, error = validate_h5_file(temp_file)
+        if not is_valid:
+            logger.error(f"Worker {task_id}: Temp file validation failed: {error}")
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
+            raise RuntimeError(f"Failed to write valid HDF5 for task {task_id}")
+        
+        # Atomic rename (safe on most filesystems)
+        os.replace(temp_file, output_file)
+        logger.info(f"Worker {task_id}: Successfully wrote {output_file}")
+        
+    except Exception as e:
+        logger.error(f"Worker {task_id} FAILED: {e}")
+        # Clean up temp file
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
+```
+
+---
+
+# Recovery from Partial Results
+
+```python
+def find_incomplete_tasks(worker_files, expected_count):
+    """Identify which tasks need to be re-run"""
+    completed_tasks = set()
+    corrupted_tasks = []
+    
+    for worker_file in worker_files:
+        # Extract task ID from filename
+        task_id = extract_task_id(worker_file)
+        
+        is_valid, _ = validate_h5_file(worker_file)
+        if is_valid:
+            completed_tasks.add(task_id)
+        else:
+            corrupted_tasks.append(task_id)
+    
+    incomplete = set(range(expected_count)) - completed_tasks
+    return sorted(incomplete + corrupted_tasks)
+
+# Re-run only missing tasks
+if incomplete_tasks:
+    logger.warning(f"Re-running {len(incomplete_tasks)} incomplete tasks: {incomplete_tasks}")
+    # Re-submit only these tasks to your multiprocessing pool
+```
+
+---
+
+# Key Improvements
+
+| Issue | Fix |
+|-------|-----|
+| **Silent corruption** | Validate files before reading |
+| **Partial writes** | Write to `.tmp`, then atomic rename |
+| **No error detection** | Check file size, signature, and structure |
+| **Unrecoverable loss** | Log which tasks failed for re-run |
+| **Cascading failure** | Stop cleanly when corruption detected |
+
+This approach ensures you can **recover from interruptions** and **identify exactly which seeds need re-running**.

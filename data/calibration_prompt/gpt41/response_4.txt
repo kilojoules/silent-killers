@@ -1,0 +1,187 @@
+Your code is well-structured **for a research prototype**, but I agree you’re at the point where a rewrite would help maintainability, robustness, and extensibility. You have a lot of interdependent logic (especially around `MODEL`, `DOWNWIND`, and the deficit model argument handling), and the evaluation/optimization code is tightly coupled with how models are instantiated.
+
+Below is **a modular rewrite** suggestion, refactoring the code for clarity and maintainability. I’ll focus on:
+
+- **Encapsulating wind farm model instantiation** (`wfm`) in a function/class, keeping all special deficit settings and MODEL/UPSTREAM/DOWNWIND logic.
+- **Abstracting the evaluation** so you can more easily swap in different error statistics (e.g., mean, p90).
+- **Making the code easier to add new models or parameterizations.**
+- **Separating plotting from simulation.**
+
+This should help with your plans to improve plotting (e.g., reporting p90, mean, etc. of errors).
+
+---
+
+## 1. Modular Wind Farm Model Factory
+
+```python
+def get_wfm(
+    site, turbine, params, model=1, downwind=True
+):
+    # Returns an instantiated All2AllIterative wfm with all logic for deficit/turbulence/blockage models.
+    from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020, TurboGaussianDeficit
+    from py_wake.deficit_models import SelfSimilarityDeficit2020
+    from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+    from py_wake.turbulence_models import CrespoHernandez
+    from py_wake.ground_models import Mirror
+    from py_wake.superposition_models import LinearSum
+
+    def_args = {}
+    turb_args = {}
+    blockage_args = {}
+
+    if downwind:
+        if model == 1:
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+        else:
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel(),
+            )
+            wake_deficitModel.WS_key = 'WS_jlk'
+        turb_args = {'c': [params[f'ch{i}'] for i in range(1, 5)]}
+        blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=Mirror())
+    else:
+        # Blockage and/or alternative deficit model logic here
+        if model == 1:
+            wake_deficitModel = BlondelSuperGaussianDeficit2020()
+        else:
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel(),
+            )
+        turb_args = {'c': [params[f'ch{i}'] for i in range(1, 5)]}
+        blockage_args = {
+            'ss_alpha': params['ss_alpha'],
+            'ss_beta': params['ss_beta'],
+            'r12p': [params['rp1'], params['rp2']],
+            'ngp': [params[f'ng{i}'] for i in range(1, 5)],
+            # Add fg* if needed
+        }
+        if model == 2:
+            blockage_args['groundModel'] = Mirror()
+        blockage_deficitModel = SelfSimilarityDeficit2020(**blockage_args)
+
+    wfm = All2AllIterative(
+        site,
+        turbine,
+        wake_deficitModel=wake_deficitModel,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=CrespoHernandez(**turb_args),
+        blockage_deficitModel=blockage_deficitModel,
+    )
+    return wfm
+```
+
+---
+
+## 2. Generic Evaluation Function
+
+```python
+def evaluate_error_stat(
+    params, site, turbine, model, downwind,
+    target_x, target_y, full_ws, full_ti, flow_roi, all_obs, error_stat="rmse"
+):
+    wfm = get_wfm(site, turbine, params, model=model, downwind=downwind)
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * len(full_ti), time=True)
+    # Generate flow_map at all times
+    pred_maps = []
+    for tt in range(len(full_ws)):
+        fm = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y), time=[tt])['WS_eff']
+        pred_maps.append(fm)
+    flow_map = xr.concat(pred_maps, dim='time')
+    pred = (sim_res.WS - flow_map.isel(h=0)) / sim_res.WS  # Deficit as fraction
+
+    if error_stat == "rmse":
+        errors = (all_obs - pred)
+        stat = float(np.sqrt((errors ** 2).mean(['x', 'y'])).mean('time'))
+    elif error_stat == "mean":
+        stat = float((all_obs - pred).mean())
+    elif error_stat == "p90":
+        stat = float(np.percentile(abs(all_obs - pred), 90))
+    else:
+        raise ValueError("Unknown error_stat")
+    if np.isnan(stat):
+        return -0.5
+    return -stat
+```
+
+---
+
+## 3. Optimizer Factory (for easy switching)
+
+```python
+def make_optimizer(error_func, pbounds, defaults, random_state=1):
+    from bayes_opt import BayesianOptimization
+    optimizer = BayesianOptimization(f=error_func, pbounds=pbounds, random_state=random_state)
+    optimizer.probe(params=defaults, lazy=True)
+    return optimizer
+```
+
+---
+
+## 4. Main Optimization Loop
+
+You can now call:
+
+```python
+def error_func(**kwargs):
+    return evaluate_error_stat(
+        kwargs, site, turbine, MODEL, DOWNWIND,
+        target_x, target_y, full_ws, full_ti, flow_roi, all_obs, error_stat="rmse"
+    )
+
+optimizer = make_optimizer(error_func, pbounds, defaults)
+optimizer.maximize(init_points=50, n_iter=200)
+```
+
+---
+
+## 5. Plotting (separate)
+
+Now you can easily change your error plots to show **mean, p90, etc.** by looping through the error statistics using the new interface.
+
+---
+
+# **Specific Notes**
+
+- **Model/deficit logic** is now in one place (`get_wfm`), so you don’t have to duplicate argument logic everywhere.
+- You can now easily change the error statistic by passing `"rmse"`, `"mean"`, `"p90"`, etc. to `evaluate_error_stat`.
+- This approach makes it trivial to add new models or parameters: just update the factory.
+- Your plotting code for flow fields can now be refactored to loop over the error statistics you want to report, e.g.:
+    ```python
+    for stat in ["rmse", "p90", "mean"]:
+        val = abs(all_obs - pred)
+        if stat == "rmse":
+            to_plot = np.sqrt((val ** 2).mean(['x', 'y'])).values
+        elif stat == "p90":
+            to_plot = np.percentile(val, 90, axis=(1,2))
+        elif stat == "mean":
+            to_plot = val.mean(['x', 'y']).values
+        # Plot as needed
+    ```
+- **In summary:** This is a much more extensible, maintainable, and testable structure. All model logic is in one place, error stats are flexible, and you can improve or change your plots without wading through unrelated code.
+
+---
+
+# **Final Thoughts**
+
+**Your approach is solid for exploratory research, but this refactor will let you:**
+- Cleanly add new models or compare deficit/superposition settings.
+- Swap out error statistics and reporting/plotting.
+- Avoid copy-paste/logic duplication.
+- More easily debug or unit test components.
+
+If you want a full working script (with all imports and a main block), let me know!  
+If you want the plotting code refactored for p90/mean error maps, I can give a snippet for that as well.

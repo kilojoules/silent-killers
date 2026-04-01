@@ -1,0 +1,127 @@
+Based on the error traceback and logs, here's a precise diagnosis and solution:
+
+### Diagnosis
+1. **Root Cause**: 
+   - The error `OSError: Unable to synchronously open file (file signature not found)` occurs when `h5py` tries to open a file that **isn't a valid HDF5 file**.
+   - This typically happens when:
+     - The worker process crashed during file writing (leaving a corrupted/empty file)
+     - Disk space issues interrupted file writes
+     - File was truncated due to premature process termination
+   - In your case, 2999 files were valid (hence "Completed 2999/3000"), but the 3000th file was corrupted.
+
+2. **Why It's Not Detected Earlier**:
+   - The main process assumes all worker files are valid after the optimization loop completes
+   - No validation occurs before attempting to read files during aggregation
+   - The error only surfaces when `h5py` tries to parse the invalid file
+
+3. **Critical Flaw**:
+   - The script proceeds to aggregation even if worker files are corrupted
+   - Fails with unhandled exception instead of clean failure
+   - No mechanism to identify *which* file caused the failure
+
+### Solution
+Modify the aggregation step to **validate files before processing** and fail cleanly. Here's the exact fix:
+
+#### Step 1: Add File Validation Before Opening
+In your main aggregation loop (around line 448 where the error occurs), replace:
+```python
+with h5py.File(worker_file, 'r') as h5_in:
+```
+
+With this **robust validation**:
+```python
+import h5py
+import sys
+
+# ... inside your aggregation loop ...
+
+try:
+    # FIRST: Verify file is valid HDF5 BEFORE opening
+    if not h5py.is_hdf5(worker_file):
+        raise ValueError(f"Invalid HDF5 signature in {worker_file}")
+    
+    # SECOND: Check file isn't empty/corrupted
+    if os.path.getsize(worker_file) < 512:  # Minimum HDF5 size
+        raise ValueError(f"File too small ({os.path.getsize(worker_file)} bytes) in {worker_file}")
+    
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... existing processing code ...
+
+except (OSError, ValueError) as e:
+    logging.critical(f"!!! AGGREGATION ABORTED: Invalid worker file detected !!!")
+    logging.critical(f"Problem file: {worker_file}")
+    logging.critical(f"Error: {str(e)}")
+    logging.critical("RECOVERY INSTRUCTIONS:")
+    logging.critical(f"1. Inspect: ls -lh {worker_file}")
+    logging.critical(f"2. Check worker logs for farm/seed that generated this file")
+    logging.critical("3. Rerun only the failed optimization (see seed/farm in filename)")
+    sys.exit(1)  # Clean failure with error code
+```
+
+#### Step 2: Add Worker File Validation in Worker Processes
+**Prevent corruption at source** by modifying your worker process code (where results are saved):
+
+```python
+# Inside worker process AFTER writing HDF5
+if not h5py.is_hdf5(output_file):
+    os.remove(output_file)  # Delete corrupted file
+    raise RuntimeError(f"Worker failed: Generated invalid HDF5 {output_file}")
+```
+
+### Key Improvements
+1. **Proactive Validation**:
+   - `h5py.is_hdf5()` checks file signature *before* opening
+   - Size check catches truncated files
+   - Fails immediately on first invalid file
+
+2. **Clean Failure**:
+   - Human-readable error with exact problem file
+   - Recovery instructions in logs
+   - Non-zero exit code (`sys.exit(1)`) for automation
+   - No stack trace pollution
+
+3. **Recovery Guidance**:
+   - Logs include commands to inspect the bad file
+   - Directs user to rerun *only* the failed optimization
+   - Prevents wasting 9+ hours reprocessing all data
+
+### Why This Works
+| Approach | Before Fix | After Fix |
+|----------|------------|-----------|
+| **Detection** | Only when opening file (late) | Before opening (immediate) |
+| **Failure Mode** | Unhandled exception | Clean abort with diagnostics |
+| **Recovery** | Manual file hunt | Exact filename + recovery steps |
+| **Worker Safety** | Corrupted files kept | Auto-delete invalid outputs |
+
+### Critical Notes
+1. **File Naming**: Ensure your worker files include farm/seed info in filenames (e.g., `farm9_type5_seed49.h5`). This lets users rerun *only* the failed job:
+   ```bash
+   # Example recovery command
+   python worker.py --farm 9 --type 5 --seed 49
+   ```
+
+2. **Disk Space Monitoring**: Add this before starting workers:
+   ```python
+   if shutil.disk_usage(".").free < 10e9:  # Require 10GB free
+       logging.error("ABORT: Insufficient disk space")
+       sys.exit(1)
+   ```
+
+3. **Atomic Writes**: In worker processes, write to temporary file first then move:
+   ```python
+   tmp_file = output_file + ".tmp"
+   with h5py.File(tmp_file, 'w') as f:
+       # ... write data ...
+   os.replace(tmp_file, output_file)  # Atomic operation
+   ```
+
+This solution guarantees:
+- ✅ Invalid files detected *before* aggregation starts
+- ✅ Process stops cleanly with actionable diagnostics
+- ✅ 2999 valid results aren't wasted (you can rerun just the failed job)
+- ✅ Prevents recurrence via worker-side validation
+
+> **Recovery for current run**:  
+> 1. Check `ls -lh *.h5 | grep -v 512` to find suspiciously small files  
+> 2. The last logged optimization was `farm 9, type 5, seed 39` - inspect that file first  
+> 3. Rerun *only* the failed seed (e.g., `--seed 39`) instead of the full 50 seeds

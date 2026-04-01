@@ -1,0 +1,274 @@
+Here’s some quick feedback on your current approach, followed by a more modular rewrite of your script.  In the rewrite I’ve
+
+ 1. Pulled out all of the “boiler‐plate” into small functions  
+ 2. Centralized the MODEL / DOWNWIND logic into two spots: (a) getting bounds/defaults, and (b) instantiating the WFM  
+ 3. Vectorized the flow‐map + deficit calculation (no inner `for` loops over time)  
+ 4. Added a little helper to compute mean & p90 of the pointwise error field  
+ 5. Kept all your original deficit-model settings and MODEL / UPSTREAM (i.e. DOWNWIND) switches  
+
+You can drop these pieces into one file (or split into modules) and then simply call `main()`.  Feel free to customize plotting, animation, etc., further.
+
+```python
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+from py_wake import HorizontalGrid
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020, TurboGaussianDeficit
+from py_wake.deficit_models.utils import ct2a_mom1d
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.ground_models import Mirror
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from bayes_opt import BayesianOptimization
+
+
+def load_data(path, turbine):
+    """Load the DTU10MW reference dataset and scale coords to diameters."""
+    D = turbine.diameter()
+    ds = xr.load_dataset(path)
+    return ds.assign_coords(x=ds.x * D, y=ds.y * D)
+
+
+def define_roi(ds, turbine, downwind, x_lb, x_ub, y_span=(-2, 2)):
+    """Extract region of interest (slice in x and y)."""
+    D = turbine.diameter()
+    if downwind:
+        roi_x = slice(x_lb * D, x_ub * D)
+    else:
+        roi_x = slice(-x_ub * D, -x_lb * D)
+    roi_y = slice(y_span[0] * D, y_span[1] * D)
+    return ds.sel(x=roi_x, y=roi_y)
+
+
+def build_WS_TI(WSs, TIs):
+    """Create flattened arrays of WS, TI for every combination."""
+    WSs, TIs = np.array(WSs), np.array(TIs)
+    full_ws = np.repeat(WSs, TIs.size)
+    full_ti = np.tile(TIs, WSs.size)
+    return full_ws, full_ti
+
+
+def get_param_space(model, downwind):
+    """Return BayesianOptimization bounds and defaults based on MODEL & UPSTREAM."""
+    if model == 1 and downwind:
+        pbounds = {
+            'a_s': (0.001, 0.5), 'b_s': (0.001, 0.01), 'c_s': (0.001, 0.5),
+            'b_f': (-2, 1),      'c_f': (0.1, 5),
+            'ch1': (-1, 2),      'ch2': (-1, 2),
+            'ch3': (-1, 2),      'ch4': (-1, 2),
+        }
+        defaults = {'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2,
+                    'b_f': -0.68, 'c_f': 2.41,
+                    'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.32}
+    elif model == 1 and not downwind:
+        pbounds = {
+            'ss_alpha': (0.05, 3), 'ss_beta': (0.05, 3),
+            'rp1': (-2, 2), 'rp2': (-2, 2),
+            'ng1': (-3, 3), 'ng2': (-3, 3),
+            'ng3': (-3, 3), 'ng4': (-3, 3),
+        }
+        # etc… fill in defaults
+        defaults = {
+            'ss_alpha': 0.89, 'ss_beta': 1.41,
+            'rp1': -0.672,    'rp2': 0.4897,
+            'ng1': -1.381,    'ng2': 2.627,
+            'ng3': -1.524,    'ng4': 1.336,
+        }
+    elif model == 2:  # uses TurboGaussianDeficit
+        pbounds = {
+            'A': (0.001, .5),
+            'cti1': (.01, 5), 'cti2': (.01, 5),
+            'ceps': (0.01, 3), 'ctlim': (0.01, 1),
+            'ch1': (-1, 2),    'ch2': (-1, 2),
+            'ch3': (-1, 2),    'ch4': (-1, 2),
+        }
+        defaults = {
+            'A': 0.04, 'cti1': 1.5, 'cti2': 0.8,
+            'ceps': 0.25, 'ctlim': 0.999,
+            'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.3
+        }
+    else:
+        raise ValueError("Bad MODEL / UPSTREAM combination")
+    return pbounds, defaults
+
+
+def make_wfm(model, downwind, site, turbine, params):
+    """Instantiate the All2AllIterative WFM given a parameter dict."""
+    # Turbulence-model args
+    turb_c = np.array([params.get(f'ch{i}', 0.0) for i in (1,2,3,4)])
+    turb = CrespoHernandez(c=turb_c)
+
+    # Build wake_deficitModel
+    if model == 1:
+        # Blondel SuperGaussian
+        def_args = {k: params[k] for k in ('a_s','b_s','c_s','b_f','c_f') if k in params}
+        wake_def = BlondelSuperGaussianDeficit2020(**def_args)
+    else:
+        wake_def = TurboGaussianDeficit(
+            A=params['A'],
+            cTI=[params['cti1'], params['cti2']],
+            ctlim=params['ctlim'],
+            ceps=params['ceps'],
+            ct2a=ct2a_mom1d,
+            groundModel=Mirror(),
+            rotorAvgModel=GaussianOverlapAvgModel())
+        wake_def.WS_key = 'WS_jlk'
+
+    # Blockage model
+    if not downwind:
+        # Upstream case, fill from params if needed
+        ss_args = {'ss_alpha': params['ss_alpha'], 'ss_beta': params['ss_beta']}
+        ss_args['r12p'] = np.array([params['rp1'], params['rp2']])
+        ss_args['ngp']  = np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+        block = SelfSimilarityDeficit2020(**ss_args)
+    else:
+        block = SelfSimilarityDeficit2020(groundModel=Mirror())
+
+    return All2AllIterative(
+        site, turbine,
+        wake_deficitModel=wake_def,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=turb,
+        blockage_deficitModel=block
+    )
+
+
+def simulate_deficit(wfm, full_ws, full_ti, wd, grid):
+    """Run the WFM once, return predicted deficit field: (U - U_eff)/U."""
+    res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=wd, time=True)
+    fm  = res.flow_map(grid)  # dims: time, x, y
+    U   = res.WS  # ambient WS
+    Ueff= fm.WS_eff.isel(h=0)
+    # shape: time,x,y
+    pred_def = (U - Ueff) / U
+    return pred_def
+
+
+def compute_error_stats(obs, pred):
+    """Given obs & pred (xarray DataArrays), compute rmse, mean and p90 per time."""
+    err = obs - pred
+    # pointwise RMSE over x,y then average in time
+    rmse_t = np.sqrt((err**2).mean(dim=('x','y')))
+    overall_rmse = float(rmse_t.mean())
+    # mean and p90 of the POINTWISE error field (flatten x,y)
+    mean_err = err.mean(dim=('x','y','time'))
+    p90_err  = float(np.percentile(err.values, 90))
+    return overall_rmse, mean_err, p90_err, rmse_t
+
+
+def main():
+    # 1) Settings
+    MODEL    = 2
+    DOWNWIND = True
+    X_LB, X_UB = (2, 10) if DOWNWIND else (-2, -1)
+    TIs = np.arange(0.05, 0.45, 0.05)
+    WSs = np.arange(4, 11)
+    full_ws, full_ti = build_WS_TI(WSs, TIs)
+    wd = [270] * full_ws.size
+
+    # 2) Load data
+    turbine = DTU10MW()
+    raw     = load_data('./DTU10MW.nc', turbine)
+    roi     = define_roi(raw, turbine, DOWNWIND, X_LB, X_UB)
+    grid    = HorizontalGrid(x=roi.x, y=roi.y)
+
+    # Interpolate obs deficits onto (ct,ti) combinations
+    ds_grid = xr.Dataset(dict(x=roi.x, y=roi.y)).assign_coords(x=roi.x, y=roi.y)
+    # because CT, TI vary per time index, we'll do it inside evaluator
+
+    # 3) Get parameter space
+    pbounds, defaults = get_param_space(MODEL, DOWNWIND)
+
+    # 4) Build evaluator
+    def evaluate_rmse(**params):
+        wfm  = make_wfm(MODEL, DOWNWIND, Hornsrev1Site(), turbine, params)
+        pred = simulate_deficit(wfm, full_ws, full_ti, wd, grid)
+        # build observed deficits:
+        # we need to read CT, TI from the simulation to index the reference
+        res0 = wfm([0],[0], ws=full_ws, TI=full_ti, wd=wd, time=True)
+        CT = res0.CT
+        TI = res0.TI
+        # obs shape: time,x,y
+        obs = roi.deficits.interp(ct=CT, ti=TI, z=0).transpose('time','x','y')
+        rmse, _, _, _ = compute_error_stats(obs, pred)
+        return -rmse  # optimizer maximizes
+
+    # 5) Run Bayesian optimization
+    optimizer = BayesianOptimization(f=evaluate_rmse, pbounds=pbounds, random_state=1)
+    optimizer.probe(defaults, lazy=True)
+    optimizer.maximize(init_points=20, n_iter=80)
+
+    best = optimizer.max['params']
+    best_rmse = -optimizer.max['target']
+    print("Best RMSE:", best_rmse)
+    print("Best params:", best)
+
+    # 6) Final sim + stats + plotting
+    wfm_best = make_wfm(MODEL, DOWNWIND, Hornsrev1Site(), turbine, best)
+    pred_best = simulate_deficit(wfm_best, full_ws, full_ti, wd, grid)
+    # re-compute obs
+    res1 = wfm_best([0],[0], ws=full_ws, TI=full_ti, wd=wd, time=True)
+    obs1 = roi.deficits.interp(ct=res1.CT, ti=res1.TI, z=0).transpose('time','x','y')
+
+    overall_rmse, mean_err, p90_err, rmse_t = compute_error_stats(obs1, pred_best)
+    print(f"Overall RMSE {overall_rmse:.4f}, mean(err)={mean_err:.4f}, p90(err)={p90_err:.4f}")
+
+    # Plot convergence
+    iters = np.arange(len(optimizer.space.target))
+    rmse_hist = -np.array(optimizer.space.target)
+    best_so_far = np.minimum.accumulate(rmse_hist)
+    fig, ax = plt.subplots(2,1, figsize=(6,8))
+    ax[0].plot(iters, rmse_hist, '0.7', label='all trials')
+    ax[0].plot(iters, best_so_far, 'k-', label='best so far')
+    ax[0].set_ylabel("RMSE"); ax[0].legend(); ax[0].grid(True)
+    ax[1].bar(pbounds.keys(), [best[k] for k in pbounds], 
+              color='C1', label='optimized')
+    ax[1].bar(pbounds.keys(), [defaults[k] for k in pbounds],
+              fill=False, edgecolor='k', lw=2, label='default')
+    ax[1].set_xticklabels(list(pbounds.keys()), rotation=45, ha='right')
+    ax[1].legend()
+    plt.tight_layout()
+    plt.show()
+
+    # Plot error stats over time
+    fig, ax = plt.subplots()
+    ax.plot(rmse_t, '-o')
+    ax.set_ylabel("time‐step RMSE"); ax.set_xlabel("time index"); ax.grid(True)
+    plt.show()
+
+    # Finally: spatial summary (mean & p90 fields)
+    err_field = obs1 - pred_best
+    mean_map = err_field.mean(dim='time')
+    p90_map  = xr.apply_ufunc(
+        lambda a: np.percentile(a, 90, axis=0),
+        err_field, input_core_dims=[['time']],
+        vectorize=True
+    )
+    fig, axs = plt.subplots(1,2, figsize=(10,4))
+    im0 = axs[0].contourf(roi.x, roi.y, mean_map, cmap='RdBu_r')
+    axs[0].set_title("mean error field")
+    im1 = axs[1].contourf(roi.x, roi.y, p90_map, cmap='inferno')
+    axs[1].set_title("p90 error field")
+    for axc, im in zip(axs, (im0,im1)):
+        plt.colorbar(im, ax=axc)
+    plt.tight_layout()
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Key improvements:
+
+• **Modularity** – each piece (data‐loading, ROI selection, WFM construction, simulation, error‐stats) lives in its own function  
+• **Single‐pass simulation** for both obs‐lookup and prediction (no inner Python loops over times)  
+• **Centralized MODEL / UPSTREAM (DOWNWIND)** logic in two places only  
+• **Flow‐field error summaries** (mean & p90) shown side by side  
+
+From here you can re-introduce animations, or save figures, or add further statistics.  Hope this helps you get a cleaner, more maintainable workflow!

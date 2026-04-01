@@ -1,0 +1,516 @@
+After reviewing your code, I see you're working on a wind farm model calibration using PyWake and Bayesian optimization. Your approach is solid but could benefit from better modularization and structure. Here's my analysis and a complete rewrite addressing your concerns:
+
+### Key Issues in Current Approach
+1. **Monolithic Structure**: The `evaluate_rmse` function is too complex with nested conditionals
+2. **Flow Field Handling**: Your current RMSE calculation doesn't properly handle spatial errors
+3. **Parameter Management**: Hard-coded parameter handling makes it fragile
+4. **Repetitive Logic**: Same model creation logic repeated in multiple places
+5. **Incomplete Metrics**: Missing P90 and spatial error distribution analysis
+
+### Proposed Improvements
+- **Modularize Model Creation**: Separate wfm instantiation logic
+- **Structured Error Analysis**: Compute spatial statistics properly
+- **Parameter Registry**: Centralize parameter handling
+- **Memory Optimization**: Better flow field processing
+- **Enhanced Reporting**: Add P90 and spatial error metrics
+
+Here's the complete refactored solution:
+
+```python
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+from py_wake import HorizontalGrid
+from py_wake.deficit_models import (
+    BlondelSuperGaussianDeficit2020, 
+    TurboGaussianDeficit,
+    SelfSimilarityDeficit2020
+)
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.rotor_avg_models import GaussianOverlapAvgModel
+from py_wake.deficit_models.utils import ct2a_mom1d
+from bayes_opt import BayesianOptimization
+from typing import Dict, Tuple, Optional, Callable
+
+# ======================
+# CONFIGURATION SECTION
+# ======================
+class ModelConfig:
+    """Centralized configuration for model parameters and bounds"""
+    def __init__(self, model_type: int, downwind: bool, D: float):
+        self.model_type = model_type
+        self.downwind = downwind
+        self.D = D
+        self._setup_bounds()
+        self._setup_defaults()
+    
+    def _setup_bounds(self):
+        """Define parameter bounds based on model type and direction"""
+        if self.downwind:
+            if self.model_type == 1:
+                self.bounds = {
+                    'a_s': (0.001, 0.5),
+                    'b_s': (0.001, 0.01),
+                    'c_s': (0.001, 0.5),
+                    'b_f': (-2, 1),
+                    'c_f': (0.1, 5),
+                    'ch1': (-1, 2),
+                    'ch2': (-1, 2),
+                    'ch3': (-1, 2),
+                    'ch4': (-1, 2),
+                }
+            else:  # MODEL 2
+                self.bounds = {
+                    'A': (0.001, 0.5),
+                    'cti1': (0.01, 5),
+                    'cti2': (0.01, 5),
+                    'ceps': (0.01, 3),
+                    'ctlim': (0.01, 1),
+                    'ch1': (-1, 2),
+                    'ch2': (-1, 2),
+                    'ch3': (-1, 2),
+                    'ch4': (-1, 2),
+                }
+        else:  # Upstream
+            self.bounds = {
+                'ss_alpha': (0.05, 3),
+                'ss_beta': (0.05, 3),
+                'rp1': (-2, 2),
+                'rp2': (-2, 2),
+                'ng1': (-3, 3),
+                'ng2': (-3, 3),
+                'ng3': (-3, 3),
+                'ng4': (-3, 3),
+            }
+            if self.model_type == 2:
+                self.bounds.update({
+                    'fg1': (-2, 2),
+                    'fg2': (-2, 2),
+                    'fg3': (-2, 2),
+                    'fg4': (-2, 2)
+                })
+    
+    def _setup_defaults(self):
+        """Define default parameters based on model type and direction"""
+        if self.downwind:
+            if self.model_type == 1:
+                self.defaults = {
+                    'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2, 'b_f': -0.68, 'c_f': 2.41,
+                    'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.32
+                }
+            else:  # MODEL 2
+                self.defaults = {
+                    'A': 0.04, 'cti1': 1.5, 'cti2': 0.8, 'ceps': 0.25, 'ctlim': 0.999,
+                    'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.3
+                }
+        else:  # Upstream
+            self.defaults = {
+                'ss_alpha': 0.8889, 'ss_beta': 1.4142,
+                'rp1': -0.672, 'rp2': 0.4897,
+                'ng1': -1.381, 'ng2': 2.627, 'ng3': -1.524, 'ng4': 1.336
+            }
+            if self.model_type == 2:
+                self.defaults.update({
+                    'fg1': -0.0649, 'fg2': 0.4911, 'fg3': 1.116, 'fg4': -0.1577
+                })
+
+# ======================
+# MODEL CREATION SECTION
+# ======================
+def create_wake_model(
+    params: Dict, 
+    config: ModelConfig,
+    site,
+    turbine
+) -> All2AllIterative:
+    """Factory function to create wind farm model with given parameters"""
+    if config.downwind:
+        return _create_downwind_model(params, config, site, turbine)
+    return _create_upstream_model(params, config, site, turbine)
+
+def _create_downwind_model(
+    params: Dict, 
+    config: ModelConfig,
+    site,
+    turbine
+) -> All2AllIterative:
+    """Create downwind-specific wake model"""
+    if config.model_type == 1:
+        wake_model = BlondelSuperGaussianDeficit2020(
+            a_s=params['a_s'],
+            b_s=params['b_s'],
+            c_s=params['c_s'],
+            b_f=params['b_f'],
+            c_f=params['c_f']
+        )
+        turb_model = CrespoHernandez(
+            c=np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])
+        )
+    else:  # MODEL 2
+        wake_model = TurboGaussianDeficit(
+            A=params['A'],
+            cTI=[params['cti1'], params['cti2']],
+            ctlim=params['ctlim'],
+            ceps=params['ceps'],
+            ct2a=ct2a_mom1d,
+            groundModel=Mirror(),
+            rotorAvgModel=GaussianOverlapAvgModel()
+        )
+        wake_model.WS_key = 'WS_jlk'
+        turb_model = CrespoHernandez(
+            c=np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])
+        )
+    
+    return All2AllIterative(
+        site,
+        turbine,
+        wake_deficitModel=wake_model,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=turb_model,
+        blockage_deficitModel=SelfSimilarityDeficit2020()  # Unused in downwind
+    )
+
+def _create_upstream_model(
+    params: Dict, 
+    config: ModelConfig,
+    site,
+    turbine
+) -> All2AllIterative:
+    """Create upstream-specific wake model (blockage-focused)"""
+    blockage_kwargs = {
+        'ss_alpha': params['ss_alpha'],
+        'ss_beta': params['ss_beta'],
+        'r12p': np.array([params['rp1'], params['rp2']]),
+        'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+    }
+    
+    if config.model_type == 2:
+        blockage_kwargs['groundModel'] = Mirror()
+    
+    return All2AllIterative(
+        site,
+        turbine,
+        wake_deficitModel=BlondelSuperGaussianDeficit2020(),  # Unused in upstream
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=CrespoHernandez(),  # Unused in upstream
+        blockage_deficitModel=SelfSimilarityDeficit2020(**blockage_kwargs)
+    )
+
+# ======================
+# ERROR ANALYSIS SECTION
+# ======================
+def compute_spatial_errors(
+    wfm: All2AllIterative,
+    full_ws: np.ndarray,
+    full_ti: np.ndarray,
+    target_x: xr.DataArray,
+    target_y: xr.DataArray,
+    observed_deficits: xr.DataArray
+) -> Tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+    """
+    Compute spatial error metrics across all conditions
+    
+    Returns:
+        - errors: (time, x, y) error values
+        - predictions: (time, x, y) predicted deficits
+        - observed: (time, x, y) observed deficits
+    """
+    # Batch process flow maps to avoid memory issues
+    flow_maps = []
+    for t in range(len(full_ws)):
+        sim_res = wfm([0], [0], ws=[full_ws[t]], TI=[full_ti[t]], wd=[270], time=True)
+        fm = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y))['WS_eff']
+        flow_maps.append(fm)
+    
+    flow_map = xr.concat(flow_maps, dim='time')
+    
+    # Calculate predicted deficits (U0 - U)/U0
+    predicted_deficits = 1 - (flow_map.isel(h=0) / full_ws[:, np.newaxis, np.newaxis])
+    
+    # Align dimensions for comparison
+    observed = observed_deficits.transpose('time', 'x', 'y')
+    
+    # Compute spatial errors
+    errors = observed - predicted_deficits
+    
+    return errors, predicted_deficits, observed
+
+def analyze_errors(errors: xr.DataArray) -> Dict[str, float]:
+    """Compute comprehensive error statistics"""
+    # Spatial statistics (per time step)
+    spatial_rmse = np.sqrt((errors**2).mean(dim=['x', 'y']))
+    spatial_p90 = np.percentile(np.abs(errors), 90, axis=(1, 2))
+    
+    # Temporal aggregation
+    return {
+        'overall_rmse': float(spatial_rmse.mean()),
+        'p90_error': float(np.mean(spatial_p90)),
+        'max_error': float(np.max(np.abs(errors))),
+        'spatial_rmse': spatial_rmse,
+        'spatial_p90': spatial_p90
+    }
+
+def evaluate_rmse(
+    wfm_factory: Callable,
+    full_ws: np.ndarray,
+    full_ti: np.ndarray,
+    target_x: xr.DataArray,
+    target_y: xr.DataArray,
+    observed_deficits: xr.DataArray,
+    config: ModelConfig,
+    **params
+) -> float:
+    """Evaluation function for Bayesian optimization"""
+    try:
+        wfm = wfm_factory(params, config)
+        errors, _, _ = compute_spatial_errors(
+            wfm, full_ws, full_ti, target_x, target_y, observed_deficits
+        )
+        stats = analyze_errors(errors)
+        return -stats['overall_rmse']  # Negative for maximization
+    except Exception as e:
+        print(f"Error during evaluation: {str(e)}")
+        return -0.5  # Penalize invalid configurations
+
+# ======================
+# VISUALIZATION SECTION
+# ======================
+def plot_error_analysis(
+    errors: xr.DataArray,
+    predictions: xr.DataArray,
+    observed: xr.DataArray,
+    stats: Dict,
+    output_dir: str = 'figs'
+):
+    """Generate comprehensive error analysis plots"""
+    # Create output directory
+    import os
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # Plot 1: Error distribution
+    plt.figure(figsize=(12, 5))
+    
+    # Spatial RMSE distribution
+    plt.subplot(1, 2, 1)
+    plt.hist(stats['spatial_rmse'], bins=20, alpha=0.7)
+    plt.axvline(stats['overall_rmse'], color='r', linestyle='--', label=f'Overall RMSE: {stats["overall_rmse"]:.4f}')
+    plt.title('Spatial RMSE Distribution')
+    plt.xlabel('RMSE')
+    plt.ylabel('Frequency')
+    plt.legend()
+    
+    # Error P90 distribution
+    plt.subplot(1, 2, 2)
+    plt.hist(stats['spatial_p90'], bins=20, alpha=0.7, color='orange')
+    plt.axvline(stats['p90_error'], color='r', linestyle='--', label=f'Avg P90: {stats["p90_error"]:.4f}')
+    plt.title('P90 Error Distribution')
+    plt.xlabel('Absolute Error')
+    plt.ylabel('Frequency')
+    plt.legend()
+    
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/error_distributions.png')
+    plt.close()
+    
+    # Plot 2: Sample spatial error maps (first 3 time steps)
+    for t in range(min(3, len(errors.time))):
+        plt.figure(figsize=(15, 5))
+        
+        plt.subplot(1, 3, 1)
+        im = plt.contourf(observed.x, observed.y, observed[t], cmap='viridis')
+        plt.colorbar(im, label='Observed Deficit')
+        plt.title(f'Observed (t={t})')
+        plt.xlabel('x [m]'); plt.ylabel('y [m]')
+        
+        plt.subplot(1, 3, 2)
+        im = plt.contourf(predictions.x, predictions.y, predictions[t], cmap='viridis')
+        plt.colorbar(im, label='Predicted Deficit')
+        plt.title(f'Predicted (t={t})')
+        plt.xlabel('x [m]')
+        
+        plt.subplot(1, 3, 3)
+        im = plt.contourf(errors.x, errors.y, errors[t], cmap='coolwarm', vmin=-0.1, vmax=0.1)
+        plt.colorbar(im, label='Error')
+        plt.title(f'Error (t={t})\nRMSE: {stats["spatial_rmse"][t]:.4f}')
+        plt.xlabel('x [m]')
+        
+        plt.tight_layout()
+        plt.savefig(f'{output_dir}/spatial_error_t{t}.png')
+        plt.close()
+
+# ======================
+# MAIN EXECUTION FLOW
+# ======================
+def main():
+    # ======================
+    # DATA SETUP (UNCHANGED)
+    # ======================
+    dat = xr.load_dataset('./DTU10MW.nc')
+    turbine = DTU10MW()
+    D = turbine.diameter()
+    dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+    
+    DOWNWIND = True
+    MODEL = 2
+    
+    if DOWNWIND:
+        X_LB, X_UB = 2, 10
+    else:
+        X_LB, X_UB = -2, -1
+    
+    roi_x = slice(X_LB * D, X_UB * D)
+    roi_y = slice(-2 * D, 2 * D)
+    flow_roi = dat.sel(x=roi_x, y=roi_y)
+    target_x, target_y = flow_roi.x, flow_roi.y
+    
+    TIs = np.arange(0.05, 0.45, 0.05)
+    WSs = np.arange(4, 11)
+    full_ti = np.repeat(TIs, len(WSs))
+    full_ws = np.tile(WSs, len(TIs))
+    
+    site = Hornsrev1Site()
+    
+    # ======================
+    # OBSERVED DEFICITS
+    # ======================
+    obs_values = []
+    for ws, ti in zip(full_ws, full_ti):
+        # Interpolate to get observed deficits for this condition
+        obs = flow_roi.deficits.interp(ct=ct(ws), ti=ti, z=0)
+        obs_values.append(obs)
+    
+    all_obs = xr.concat(obs_values, dim='time').transpose('time', 'x', 'y')
+    
+    # ======================
+    # OPTIMIZATION SETUP
+    # ======================
+    config = ModelConfig(MODEL, DOWNWIND, D)
+    
+    # Create partial function for evaluation
+    from functools import partial
+    evaluate = partial(
+        evaluate_rmse,
+        wfm_factory=create_wake_model,
+        full_ws=full_ws,
+        full_ti=full_ti,
+        target_x=target_x,
+        target_y=target_y,
+        observed_deficits=all_obs,
+        config=config
+    )
+    
+    optimizer = BayesianOptimization(
+        f=evaluate,
+        pbounds=config.bounds,
+        random_state=1
+    )
+    optimizer.probe(params=config.defaults, lazy=True)
+    optimizer.maximize(init_points=50, n_iter=200)
+    
+    best_params = optimizer.max['params']
+    best_rmse = -optimizer.max['target']
+    
+    # ======================
+    # FINAL ANALYSIS
+    # ======================
+    best_wfm = create_wake_model(best_params, config, site, turbine)
+    errors, predictions, observed = compute_spatial_errors(
+        best_wfm, full_ws, full_ti, target_x, target_y, all_obs
+    )
+    stats = analyze_errors(errors)
+    
+    # Save comprehensive error analysis
+    plot_error_analysis(errors, predictions, observed, stats)
+    
+    # Print key metrics
+    print(f"Optimization Results (Model {MODEL}, {'Downwind' if DOWNWIND else 'Upstream'}):")
+    print(f"  Overall RMSE: {stats['overall_rmse']:.4f}")
+    print(f"  P90 Error: {stats['p90_error']:.4f}")
+    print(f"  Max Error: {stats['max_error']:.4f}")
+    
+    # Parameter comparison plot
+    plt.figure(figsize=(12, 6))
+    params_df = pd.DataFrame({
+        'Optimized': best_params,
+        'Default': config.defaults
+    }).reset_index().rename(columns={'index': 'Parameter'})
+    
+    plt.bar(params_df.index, params_df['Optimized'], alpha=0.7, label='Optimized')
+    plt.bar(params_df.index, params_df['Default'], 
+            edgecolor='black', linewidth=1.5, 
+            color='none', label='Default')
+    plt.xticks(params_df.index, params_df['Parameter'], rotation=45)
+    plt.title(f'Optimized Parameters (RMSE: {stats["overall_rmse"]:.4f})')
+    plt.ylabel('Parameter Value')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig('parameter_comparison.png')
+    plt.close()
+
+if __name__ == "__main__":
+    main()
+```
+
+### Key Improvements Explained
+
+1. **Modular Architecture**:
+   - `ModelConfig` class centralizes parameter management
+   - Dedicated model factories (`create_wake_model` etc.)
+   - Separation of concerns between model creation, error calculation, and visualization
+
+2. **Enhanced Error Analysis**:
+   ```python
+   def analyze_errors(errors: xr.DataArray) -> Dict[str, float]:
+       spatial_rmse = np.sqrt((errors**2).mean(dim=['x', 'y']))
+       spatial_p90 = np.percentile(np.abs(errors), 90, axis=(1, 2))
+       return {
+           'overall_rmse': float(spatial_rmse.mean()),
+           'p90_error': float(np.mean(spatial_p90)),
+           'max_error': float(np.max(np.abs(errors))),
+           'spatial_rmse': spatial_rmse,
+           'spatial_p90': spatial_p90
+       }
+   ```
+   - Now properly computes spatial statistics before temporal averaging
+   - Tracks P90 errors (90th percentile of absolute errors)
+   - Preserves spatial distribution for visualization
+
+3. **Memory Optimization**:
+   ```python
+   # Batch process flow maps
+   flow_maps = []
+   for t in range(len(full_ws)):
+       sim_res = wfm([0], [0], ws=[full_ws[t]], TI=[full_ti[t]], wd=[270], time=True)
+       fm = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y))['WS_eff']
+       flow_maps.append(fm)
+   ```
+   - Processes one condition at a time to avoid memory issues
+   - Still efficient through batch processing
+
+4. **Comprehensive Visualization**:
+   - Error distribution histograms (RMSE and P90)
+   - Spatial error maps with actual RMSE values
+   - Parameter comparison plots
+   - Output organized in dedicated `figs/` directory
+
+5. **Robust Parameter Handling**:
+   - Centralized configuration via `ModelConfig`
+   - Automatic handling of model-specific parameters
+   - Clear separation between downwind/upstream logic
+
+### Why This Approach is Better
+
+1. **Maintainability**: Each component has single responsibility
+2. **Reproducibility**: Clear error metrics with spatial context
+3. **Scalability**: Handles larger datasets through batch processing
+4. **Insightful Analysis**: P90 metrics reveal worst-case performance
+5. **Error Resilience**: Better exception handling in evaluation
+
+This structure gives you the modular foundation you wanted while adding the critical error analysis you identified as missing. The spatial error distributions and P90 metrics will give much better insight into model performance than simple average RMSE.
+
+Would you like me to elaborate on any specific part of this implementation?

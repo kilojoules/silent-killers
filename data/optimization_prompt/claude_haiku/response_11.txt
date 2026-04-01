@@ -1,0 +1,175 @@
+# Diagnosis
+
+The issue is clear: **One or more worker-generated HDF5 files are corrupted** (invalid file signature), and the main process tries to read them *after* all workers have completed, with no validation. By then, it's too late to recover.
+
+The corruption likely occurred during:
+1. **Incomplete writes** - Worker process crashed/was killed mid-write
+2. **Concurrent access** - Multiple workers writing to the same file
+3. **Join operation** - The main process killed workers before they finished flushing to disk
+
+## Solution: Add Pre-Join Validation & Graceful Recovery
+
+```python
+import h5py
+import os
+from pathlib import Path
+import logging
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, timeout=5):
+    """
+    Validate HDF5 file integrity before merging.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r', swmr=False) as f:
+            # Try to access the file structure
+            _ = f.keys()
+            # Optionally verify specific datasets exist
+            return True, None
+    except OSError as e:
+        return False, f"HDF5 corruption: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+def check_all_worker_files(worker_files):
+    """
+    Validate all worker files before proceeding.
+    Returns list of invalid files.
+    """
+    invalid_files = []
+    
+    logger.info(f"Validating {len(worker_files)} worker files...")
+    
+    for filepath in worker_files:
+        is_valid, error_msg = validate_hdf5_file(filepath)
+        if not is_valid:
+            invalid_files.append((filepath, error_msg))
+            logger.error(f"✗ {filepath}: {error_msg}")
+        else:
+            logger.debug(f"✓ {filepath} is valid")
+    
+    return invalid_files
+
+def main():
+    # ... your existing code ...
+    
+    # BEFORE joining workers, set a timeout and signal
+    logger.info("Waiting for workers to complete...")
+    
+    # Give workers grace period to finish
+    for process in processes:
+        process.join(timeout=300)  # 5 minute timeout per worker
+        if process.is_alive():
+            logger.warning(f"Worker {process.pid} did not finish in time, terminating...")
+            process.terminate()
+            process.join(timeout=10)
+            if process.is_alive():
+                process.kill()
+    
+    logger.info("All workers finished. Validating output files...")
+    
+    # Collect all worker files
+    worker_files = [
+        f"worker_{i}_{seed}.h5" 
+        for i in range(num_workers) 
+        for seed in seed_list
+    ]
+    
+    # VALIDATE before reading
+    invalid_files = check_all_worker_files(worker_files)
+    
+    if invalid_files:
+        logger.error(f"\n{'='*60}")
+        logger.error(f"CRITICAL: {len(invalid_files)} corrupted worker files detected!")
+        logger.error(f"{'='*60}")
+        for filepath, error in invalid_files:
+            logger.error(f"  - {filepath}: {error}")
+        
+        # Option 1: Fail cleanly
+        raise RuntimeError(
+            f"Cannot proceed: {len(invalid_files)} worker files are corrupted. "
+            f"Try re-running failed seeds or check disk space."
+        )
+        
+        # Option 2: Skip corrupted files and continue (if acceptable)
+        # logger.warning("Continuing without corrupted files (data loss!)")
+        # worker_files = [f for f in worker_files if f not in [p for p, _ in invalid_files]]
+    
+    # NOW safe to read files
+    logger.info("All files validated. Proceeding with merge...")
+    
+    for worker_file in worker_files:
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... your merge logic ...
+                pass
+        except Exception as e:
+            logger.error(f"Failed to read {worker_file}: {e}")
+            raise
+
+if __name__ == "__main__":
+    main()
+```
+
+## Additional Hardening for Worker Processes
+
+```python
+def worker_process(worker_id, seed_list, output_dir):
+    """Modified worker with safe file writing"""
+    import tempfile
+    
+    for seed in seed_list:
+        output_file = f"{output_dir}/worker_{worker_id}_{seed}.h5"
+        
+        try:
+            # Write to temporary file first
+            temp_file = output_file + ".tmp"
+            
+            with h5py.File(temp_file, 'w') as f:
+                # ... your optimization code ...
+                f.flush()  # Force write to disk
+                os.fsync(f.fileno())  # Sync filesystem
+            
+            # Atomic rename only after successful write
+            os.replace(temp_file, output_file)
+            logger.info(f"Worker {worker_id}: Successfully wrote {output_file}")
+            
+        except Exception as e:
+            logger.error(f"Worker {worker_id} failed on seed {seed}: {e}")
+            # Clean up temp file
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
+            raise
+```
+
+## Recovery Strategy
+
+If you have partial results, you can:
+
+```python
+def recover_from_backup(corrupted_file):
+    """
+    Check if backup/checkpoint exists
+    """
+    backup = corrupted_file.replace('.h5', '.backup.h5')
+    if os.path.exists(backup):
+        logger.info(f"Restoring from backup: {backup}")
+        shutil.copy(backup, corrupted_file)
+        return True
+    return False
+```
+
+## Key Changes:
+✅ **Validate before reading** - Catch corruption early  
+✅ **Graceful failure** - Clear error messages  
+✅ **Worker timeouts** - Prevent hung processes  
+✅ **Atomic writes** - Use temp files + rename  
+✅ **Explicit sync** - Force disk writes  
+✅ **Logging** - Track which files fail
+
+This ensures you either complete successfully or fail with clear diagnostics for recovery.

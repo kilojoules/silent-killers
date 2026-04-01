@@ -1,0 +1,134 @@
+Based on the error traceback and log output, here's a clear diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: The script fails when trying to open a worker HDF5 file that is **corrupted or incomplete** (specifically missing the HDF5 file signature). This happens during the result aggregation phase after 2999 successful optimizations.
+
+2. **Root Cause**:
+   - A worker process likely crashed or was killed **during file writing** (e.g., due to timeout, OOM, or hardware issue)
+   - This left an incomplete/corrupted `.h5` file that lacks the required HDF5 signature (`\211HDF\r\n\032\n`)
+   - The main process blindly attempts to open all worker files without validation, causing the fatal `OSError`
+
+3. **Why It's Late in Execution**:
+   - Worker files are processed in the final aggregation phase (after all optimizations complete)
+   - The error occurs when processing the **3000th file** (the last one), hence the "2999/3000 completed" message
+   - The repeated "130 possible points..." lines indicate worker processes finished late but their files are invalid
+
+4. **Critical Flaw in Current Code**:
+   ```python
+   with h5py.File(worker_file, 'r') as h5_in:  # No validation before opening
+   ```
+   - No checks for file existence, size, or HDF5 validity
+   - Failure crashes the entire process after hours of computation
+
+---
+
+### Solution: Reliable Error Detection & Clean Shutdown
+Modify the result aggregation loop to **validate worker files before processing** and fail cleanly when corruption is detected. Here's the exact fix:
+
+#### Step 1: Add HDF5 Signature Validation Function
+```python
+import os
+
+def is_valid_hdf5(file_path: str) -> bool:
+    """Check if file exists and has valid HDF5 signature"""
+    HDF5_SIGNATURE = b'\211HDF\r\n\032\n'  # 8-byte HDF5 signature
+    
+    if not os.path.exists(file_path):
+        return False
+    if os.path.getsize(file_path) < 8:  # Signature is 8 bytes
+        return False
+    
+    with open(file_path, 'rb') as f:
+        return f.read(8) == HDF5_SIGNATURE
+```
+
+#### Step 2: Modify the Aggregation Loop (Critical Fix)
+Replace your current worker file processing loop with this **robust version**:
+
+```python
+# In your main() function, where results are aggregated:
+results = []
+valid_count = 0
+
+for i, worker_file in enumerate(worker_files):
+    # 1. Validate file BEFORE opening with h5py
+    if not is_valid_hdf5(worker_file):
+        # 2. Identify problematic task from filename
+        try:
+            # Extract parameters from filename (ADJUST PATTERN TO YOUR NAMING)
+            import re
+            match = re.search(r'farm(\d+)_type(\d+)_seed(\d+)', worker_file)
+            if match:
+                farm, type_, seed = match.groups()
+                task_info = f"farm={farm}, type={type_}, seed={seed}"
+            else:
+                task_info = "unknown_task"
+        except:
+            task_info = "parsing_failed"
+        
+        # 3. Clean failure with actionable logs
+        logger.error(
+            f"INVALID WORKER FILE: {worker_file}\n"
+            f"  → Task: {task_info}\n"
+            f"  → Size: {os.path.getsize(worker_file)} bytes\n"
+            f"  → Action: Delete this file and re-run ONLY this task"
+        )
+        sys.exit(1)  # Clean shutdown with error code
+    
+    # 4. Safe processing of VALID files
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... [your existing processing code] ...
+        results.append(...)
+        valid_count += 1
+
+logger.info(f"Successfully processed {valid_count}/{len(worker_files)} results")
+```
+
+#### Key Improvements:
+1. **Pre-Open Validation**:
+   - Checks for HDF5 signature **before** involving `h5py`
+   - Catches corruption early without expensive HDF5 initialization
+
+2. **Actionable Error Reporting**:
+   - Extracts task parameters (`farm/type/seed`) directly from filename
+   - Shows file size (helps distinguish 0-byte vs partial writes)
+   - Clear instructions for recovery ("delete and re-run this task")
+
+3. **Clean Failure**:
+   - Exits immediately with `sys.exit(1)` upon first invalid file
+   - Prevents wasted computation on subsequent files
+   - Returns non-zero exit code for automation pipelines
+
+4. **Recovery Workflow**:
+   ```bash
+   # After failure, fix the specific task:
+   rm /path/to/corrupted_file_farm9_type5_seed49.h5
+   python precompute_farm_layouts.py --farm 9 --type 5 --seed 49
+   ```
+
+---
+
+### Why This Works
+| Scenario | Old Behavior | New Behavior |
+|----------|--------------|--------------|
+| Corrupted worker file | Crashes after hours with cryptic traceback | **Fails immediately** with:<br>`INVALID WORKER FILE: .../farm9_type5_seed49.h5`<br>`Task: farm=9, type=5, seed=49` |
+| Missing worker file | Same cryptic crash | Same actionable error |
+| Valid files | Processes successfully | Processes successfully |
+| Worker crash during write | Silent data corruption | **Detected before processing** |
+
+> 💡 **Pro Tip**: Add this to your worker process to prevent corruption:
+> ```python
+> # In worker function BEFORE writing HDF5
+> import tempfile
+> with tempfile.NamedTemporaryFile(dir=output_dir, delete=False) as tmp:
+>     save_to_hdf5(tmp.name)  # Write to temp file
+> os.replace(tmp.name, final_path)  # Atomic rename
+> ```
+
+This solution ensures:
+1. Invalid files are caught **before** HDF5 processing
+2. Exact task parameters are logged for recovery
+3. Process exits cleanly **without** partial results
+4. Zero wasted computation after failure
+
+The fix adds minimal overhead (8-byte read per file) but prevents catastrophic late-stage failures. For your 50-seed run, this will isolate failures to individual tasks instead of losing all progress.

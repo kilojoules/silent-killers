@@ -1,0 +1,99 @@
+### Diagnosis
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic HDF5 error. It means the file exists on the disk, but the **HDF5 header (the "signature") is missing or corrupted.**
+
+**Why did this happen?**
+1. **Partial Write/Crash:** A worker process was likely killed (due to an Out-of-Memory error, a time limit on a cluster, or a segfault) while it was in the middle of writing the file. The file was "created" by the OS, but the HDF5 library never got to finalize the metadata.
+2. **Filesystem Latency:** On HPC clusters (using Lustre or NFS), there is often a delay between a worker closing a file and the main node seeing the updated metadata.
+3. **The "2999/3000" Clue:** Your logs show `Completed 2999/3000`. This confirms that exactly one worker failed to finish its task correctly, leaving behind a "ghost" file that was 0 bytes or corrupted. The script proceeded to the "joining" phase anyway, tried to read that invalid file, and crashed.
+
+---
+
+### How to Modify the Script for Reliability
+
+To ensure this is detected and handled cleanly, you should implement **Validation**, **Atomic Writing**, and **Strict Error Checking**.
+
+#### 1. Add an HDF5 Integrity Check
+Before trying to open a worker file for merging, use `h5py.is_hdf5()` to verify it is valid.
+
+```python
+import h5py
+import os
+
+# Inside your main() function where you loop through worker_files:
+for worker_file in worker_files:
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file missing: {worker_file}")
+    
+    if not h5py.is_hdf5(worker_file):
+        # This is where your current script crashes. 
+        # Now we catch it and provide a helpful error.
+        print(f"CRITICAL ERROR: {worker_file} is corrupted or empty.")
+        # Optionally: list the specific seed/farm associated with this file
+        sys.exit(1) # Stop the process cleanly
+```
+
+#### 2. Implement "Atomic" Writing in Workers
+To prevent corrupted files from existing in the first place, workers should write to a `.tmp` file and only rename it to `.h5` when successfully finished.
+
+**In the Worker Function:**
+```python
+def worker_task(output_path, ...):
+    tmp_path = output_path + ".tmp"
+    try:
+        with h5py.File(tmp_path, 'w') as f:
+            # ... perform optimization and write data ...
+            f.flush()
+        
+        # Only rename if the 'with' block finishes successfully
+        os.replace(tmp_path, output_path)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path) # Clean up the mess
+        raise e
+```
+
+#### 3. Use a "Strict" Progress Tracker
+Instead of just counting successes, keep track of exactly which seeds failed.
+
+```python
+# Instead of: 2999/3000 optimizations successful
+results = pool.map(worker_func, tasks)
+
+failed_indices = [i for i, res in enumerate(results) if res is None] # or use Try/Except
+
+if failed_indices:
+    print(f"Error: The following indices failed: {failed_indices}")
+    print("Aborting merge to prevent data corruption.")
+    sys.exit(1)
+```
+
+---
+
+### How to recover your missing data?
+
+Since you have 2999 valid files and only 1 is corrupted, you don't want to restart the 9-hour process. 
+
+1. **Identify the culprit:** 
+   Run this small snippet in the directory with your worker files:
+   ```python
+   import h5py
+   import os
+   import glob
+
+   for f in glob.glob("worker_*.h5"): # Adjust pattern to your naming
+       if not h5py.is_hdf5(f):
+           print(f"Corrupted file found: {f}")
+           # os.remove(f) # Delete it so you can re-run just this one
+   ```
+
+2. **Patch the Script for Recovery:**
+   Modify your `main()` to skip seeds that already have a valid `.h5` file:
+   ```python
+   if os.path.exists(expected_output) and h5py.is_hdf5(expected_output):
+       print(f"Skipping {expected_output}, already done.")
+       continue
+   ```
+
+3. **Manual Merge:**
+   Once you've identified and re-run the single missing seed, you can run just the "joining operation" part of your script to combine the 3000 files into your final dataset.

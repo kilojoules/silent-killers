@@ -1,0 +1,226 @@
+# Diagnosis
+
+The issue is clear: **One or more HDF5 files written by worker processes are corrupted** (incomplete write, process killed mid-write, or disk error). The error "file signature not found" means the file header is missing or corrupted.
+
+The problem occurs in the **main process** trying to read worker files *after* all multiprocessing is complete, so you can't detect the corruption until it's too late.
+
+## Root Causes
+
+1. **No validation** of worker files immediately after they're written
+2. **No error handling** in worker processes when writing fails
+3. **Silent failures** - a worker crash doesn't stop the main process
+4. **Late detection** - corruption only found when joining results
+
+---
+
+# Solution: Reliable Error Detection & Clean Shutdown
+
+Here's a modified approach:
+
+```python
+import h5py
+import logging
+import os
+from pathlib import Path
+from multiprocessing import Pool, Manager
+import signal
+import sys
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, timeout=5):
+    """
+    Validate HDF5 file integrity immediately after creation.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            _ = list(f.keys())
+            # Verify required datasets exist
+            if len(f.keys()) == 0:
+                return False, "File has no datasets"
+        return True, None
+    except OSError as e:
+        return False, f"HDF5 corruption: {str(e)}"
+    except Exception as e:
+        return False, f"Validation error: {str(e)}"
+
+def worker_function(args, worker_id, output_dir):
+    """
+    Worker function with built-in error handling and validation.
+    """
+    try:
+        farm_id, farm_type, seed = args
+        worker_file = output_dir / f"worker_{worker_id}_{farm_id}_{farm_type}_{seed}.h5"
+        
+        # Your optimization code here
+        # ... existing optimization logic ...
+        
+        # Write results
+        try:
+            with h5py.File(worker_file, 'w') as f:
+                # Write your data
+                f.create_dataset('results', data=optimized_layout)
+            
+            # IMMEDIATELY validate the file
+            is_valid, error_msg = validate_hdf5_file(worker_file)
+            if not is_valid:
+                logger.error(f"Worker {worker_id}: File validation failed - {error_msg}")
+                worker_file.unlink()  # Delete corrupted file
+                return {
+                    'status': 'failed',
+                    'worker_id': worker_id,
+                    'error': error_msg,
+                    'farm_id': farm_id,
+                    'type': farm_type,
+                    'seed': seed
+                }
+            
+            logger.info(f"Worker {worker_id}: File validated successfully")
+            return {
+                'status': 'success',
+                'worker_id': worker_id,
+                'worker_file': str(worker_file),
+                'farm_id': farm_id,
+                'type': farm_type,
+                'seed': seed
+            }
+            
+    except Exception as e:
+        logger.error(f"Worker {worker_id} crashed: {str(e)}", exc_info=True)
+        return {
+            'status': 'failed',
+            'worker_id': worker_id,
+            'error': f"Worker crashed: {str(e)}"
+        }
+
+def main():
+    output_dir = Path("output")
+    output_dir.mkdir(exist_ok=True)
+    
+    # Setup logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
+    
+    # Your task list
+    tasks = [...]  # Your optimization tasks
+    
+    failed_tasks = []
+    successful_files = []
+    
+    try:
+        # Run workers with error tracking
+        with Pool(processes=num_workers) as pool:
+            results = []
+            for worker_id, task in enumerate(tasks):
+                result = pool.apply_async(
+                    worker_function,
+                    args=(task, worker_id, output_dir)
+                )
+                results.append(result)
+            
+            # Collect results with timeout
+            for i, result in enumerate(results):
+                try:
+                    worker_result = result.get(timeout=300)  # 5 minute timeout per task
+                    
+                    if worker_result['status'] == 'failed':
+                        logger.error(f"Task {i} failed: {worker_result.get('error')}")
+                        failed_tasks.append(worker_result)
+                    else:
+                        successful_files.append(worker_result['worker_file'])
+                        logger.info(f"Task {i} completed successfully")
+                
+                except TimeoutError:
+                    logger.error(f"Task {i} timed out - worker may have hung")
+                    failed_tasks.append({
+                        'status': 'failed',
+                        'error': 'Task timeout',
+                        'task_index': i
+                    })
+                except Exception as e:
+                    logger.error(f"Error collecting result {i}: {str(e)}")
+                    failed_tasks.append({
+                        'status': 'failed',
+                        'error': f'Collection error: {str(e)}',
+                        'task_index': i
+                    })
+        
+        # Check if we have critical failures
+        if failed_tasks:
+            logger.warning(f"\n{'='*60}")
+            logger.warning(f"FAILED TASKS: {len(failed_tasks)}/{len(tasks)}")
+            logger.warning(f"{'='*60}")
+            for failure in failed_tasks:
+                logger.warning(f"  {failure}")
+            
+            # Decide whether to continue
+            failure_rate = len(failed_tasks) / len(tasks)
+            if failure_rate > 0.05:  # More than 5% failure
+                logger.critical(f"Failure rate too high ({failure_rate*100:.1f}%). Aborting.")
+                sys.exit(1)
+        
+        # Now safely read successful files
+        logger.info(f"\nReading {len(successful_files)} valid worker files...")
+        for worker_file in successful_files:
+            try:
+                # Validate again before reading
+                is_valid, error_msg = validate_hdf5_file(worker_file)
+                if not is_valid:
+                    logger.error(f"File became invalid: {worker_file} - {error_msg}")
+                    continue
+                
+                with h5py.File(worker_file, 'r') as f:
+                    # Process results
+                    pass
+                
+            except Exception as e:
+                logger.error(f"Error reading {worker_file}: {e}")
+                continue
+        
+        logger.info("Processing completed successfully!")
+    
+    except KeyboardInterrupt:
+        logger.warning("Process interrupted by user")
+        sys.exit(1)
+    except Exception as e:
+        logger.critical(f"Fatal error in main: {e}", exc_info=True)
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
+```
+
+---
+
+## Key Improvements
+
+| Issue | Solution |
+|-------|----------|
+| **Silent worker crashes** | Worker returns error status instead of crashing |
+| **Corrupted files not detected** | Immediate validation after write |
+| **Late error detection** | Errors caught before joining results |
+| **No recovery path** | Failed tasks logged for re-running |
+| **Cascading failures** | Timeout handling prevents hung workers |
+| **Partial data loss** | Validates before reading, logs failures |
+
+---
+
+## Additional Recommendations
+
+1. **Check disk space** during optimization
+2. **Use checksums** in HDF5 files for extra validation
+3. **Implement checkpointing** - save progress frequently
+4. **Monitor worker processes** for memory/CPU issues
+5. **Re-run failed tasks** separately after identifying root cause
+
+Would you like me to help implement any of these additional safeguards?

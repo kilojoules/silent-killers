@@ -1,0 +1,171 @@
+Based on the traceback and the output logs, here is the diagnosis and the solution to fix your script.
+
+### Diagnosis
+
+**The Root Cause:**
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script tried to open a file expecting a valid HDF5 (`.h5`) dataset, but the file is either:
+1.  **Corrupted**: A write operation partially failed or the process was interrupted, leaving the file in an inconsistent state.
+2.  **Empty/Truncated**: The file exists but contains zero bytes or data smaller than the HDF5 header size.
+3.  **Not an HDF5 file**: The file might be a temporary lock file, a text log, or a binary file that wasn't written correctly.
+
+**Why the Joining Operation "Killed" You:**
+You suspected the joining operation. This is highly likely. In Python data processing (Pandas/HDF5), a "join" or "merge" usually requires reading all input files first.
+*   If the script successfully optimized 2999 seeds, it likely wrote those files to disk.
+*   During the processing of seed #3000 (or the final accumulation step), the write process was interrupted (network glitch, OOM kill, or manual interrupt).
+*   The script then attempted to **read** these files to perform the join/aggregation.
+*   When it hit the file containing the incomplete write, `h5py` threw the `file signature not found` error because the internal structure of that specific file is broken.
+
+**The Log Discrepancy:**
+Notice the logs say:
+> `INFO:main:Completed 2999/3000 optimizations successfully`
+> ...
+> `Traceback ... line 448 ...`
+
+This confirms the optimization loop finished 2999 items, but the **post-processing step** (likely the loop that reads all files to aggregate or join them) is where it crashed on the last file.
+
+---
+
+### Solution: Robust File Validation & Clean Exit
+
+To ensure reliability, you must validate every file **before** attempting to open it. If a file is invalid, the script should:
+1.  Log the specific error.
+2.  **Skip** that worker file (to prevent crashing).
+3.  Optionally, delete the corrupted file to avoid confusion later.
+4.  Continue processing remaining files.
+5.  Exit cleanly after the loop finishes.
+
+Here is the modified code section for your `precompute_farm_layouts.py`. Replace your current file-opening logic (around line 448) with this robust wrapper.
+
+#### Modified Code Snippet
+
+```python
+import h5py
+import os
+import logging
+from typing import Optional, List, Tuple
+
+# Ensure logging is configured to show warnings clearly
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+def safe_open_h5(file_path: str, mode: str = 'r') -> Optional[h5py.File]:
+    """
+    Safely attempts to open an HDF5 file.
+    Returns the file object if valid, None otherwise.
+    """
+    # 1. Check if file exists
+    if not os.path.isfile(file_path):
+        logger.warning(f"File not found: {file_path}")
+        return None
+
+    try:
+        # 2. Attempt to open
+        f = h5py.File(file_path, mode)
+        # 3. Validate it looks like an HDF5 file by checking the magic number
+        # HDF5 files start with the signature: \211HDF\r\n\032\n
+        # h5py does this internally, but explicit checks help debug 'signature not found'
+        if not f.id.is_valid():
+            logger.error(f"File exists but is not a valid HDF5 file (or is empty/corrupted): {file_path}")
+            f.close()
+            return None
+            
+        return f
+
+    except OSError as e:
+        # Specifically catch 'file signature not found' and other IO errors
+        logger.error(f"IO Error opening {file_path}: {e}")
+        # Optional: Delete the corrupted file so you don't have to clean it manually later
+        # if "file signature not found" in str(e):
+        #     try:
+        #         os.remove(file_path)
+        #         logger.info(f"Deleted corrupted file: {file_path}")
+        #     except Exception as e_del:
+        #         logger.warning(f"Could not delete corrupted file {file_path}: {e_del}")
+        return None
+    except Exception as e:
+        # Catch any other unexpected errors
+        logger.error(f"Unexpected error opening {file_path}: {e}")
+        return None
+
+def main():
+    # ... (Your existing setup code: loading seeds, defining paths, etc.) ...
+    
+    # Assume 'worker_files' is your list of path strings
+    # Assume 'results_list' is your list to store results
+    
+    valid_results = []
+    failed_files = []
+
+    for worker_file in worker_files:
+        logger.info(f"Processing worker file: {worker_file}")
+        
+        # USE THE SAFE FUNCTION HERE
+        with safe_open_h5(worker_file, 'r') as h5_in:
+            if h5_in is None:
+                logger.warning(f"Skipping invalid file: {worker_file}. Continuing with other files.")
+                failed_files.append(worker_file)
+                # Do not append to valid_results
+                continue
+            
+            try:
+                # --- YOUR ORIGINAL PROCESSING LOGIC GOES HERE ---
+                # Example: data = h5_in['group_name'][:] 
+                # ... perform your join or aggregation logic here ...
+                
+                # Dummy placeholder for your actual logic
+                result_data = h5_in.attrs.get('data', None) 
+                
+                valid_results.append(result_data)
+                
+            except Exception as e:
+                logger.error(f"Error processing data inside {worker_file}: {e}")
+                failed_files.append(worker_file)
+                # Break or continue? Usually continue to save other data
+                continue
+
+    # --- POST-PROCESSING ---
+    logger.info(f"Processing complete.")
+    logger.info(f"Successfully processed {len(valid_results)} files.")
+    logger.info(f"Failed/Corrupted files skipped: {len(failed_files)}")
+    
+    if failed_files:
+        logger.warning(f"Note: The following files appear to be corrupted and were skipped: {failed_files}")
+        # You can choose to exit with an error code here if the data is critical
+        # sys.exit(1) 
+        
+    # Proceed with your final aggregation/join using valid_results only
+    # final_data = aggregate(valid_results)
+    
+    return valid_results
+
+if __name__ == "__main__":
+    # Your original entry point
+    main()
+```
+
+### Key Changes Explained
+
+1.  **`safe_open_h5` Function**:
+    *   Wraps `h5py.File` in a `try...except OSError` block.
+    *   Checks `os.path.isfile` first to avoid trying to open non-existent paths.
+    *   Returns `None` if the file is corrupted, allowing the main loop to `continue` instead of crashing.
+
+2.  **Context Manager Safety**:
+    *   The `with` statement now wraps the *safe* function. If the function returns `None`, the `with` block effectively skips the body, preventing the crash at line 448.
+
+3.  **Explicit Error Logging**:
+    *   Instead of a generic traceback stopping the script, you now get a clear message: `Skipping invalid file: path/to/file.h5`. This makes it easy to identify which specific seed failed.
+
+4.  **Recovery Strategy**:
+    *   The script will successfully process seeds 1–2999 (assuming they are valid) and skip the broken one.
+    *   Your final join operation will run on the subset of valid data.
+
+### Recommendation for Data Recovery
+
+Since you mentioned the files might help recover missing data:
+
+1.  **Identify the Broken File**: Run the script once with the code above. It will print `Failed/Corrupted files skipped: [filename]`.
+2.  **Re-run Optimization**: If the file is truly corrupted (random bits), it cannot be "repaired." You **must** re-run the optimization for that specific seed (e.g., Seed 3000) to generate a fresh, valid `.h5` file.
+3.  **Combine Results**: Once you have the fresh file, run the script again. It will now have 3000 valid files, and the join operation will succeed.
+
+If you have backups of the *logs* from the successful runs (1-2999), you can potentially reconstruct the missing seed's data if your logging captured the intermediate state, but for binary HDF5 files containing complex arrays, **re-running the optimization for that specific seed is the only reliable method.**

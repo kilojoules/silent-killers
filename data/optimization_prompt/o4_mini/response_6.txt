@@ -1,0 +1,83 @@
+The reason you are only discovering your “bad” HDF5 file at the very end, after 2999 successful reads, is simply that your join‐up code blindly tries every worker file and only on the one corrupt file does h5py finally blow up.  What you really want is:
+
+  1.  detect bad worker files _before_ you do 3000 successful reads  
+  2.  abort immediately as soon as you hit one of them  
+
+Here are three easy changes you can make:
+
+1)  In your “join” loop, do a quick file‐size or existence check and wrap your h5py.File(...) in a try/except.  As soon as you discover a problem, log it at ERROR/CRITICAL level and sys.exit(1).  
+
+   ```python
+   import sys, os, logging
+   import h5py
+
+   logger = logging.getLogger("main")
+
+   def merge_all(worker_files, output_file):
+       with h5py.File(output_file, "w") as h5_out:
+           for wf in worker_files:
+               # 1) quick pre-flight check
+               if not os.path.exists(wf):
+                   logger.critical(f"Missing worker file: {wf}")
+                   sys.exit(1)
+               if os.path.getsize(wf) < 100:   # or whatever minimum bytes you expect
+                   logger.critical(f"Worker file too small / empty: {wf}")
+                   sys.exit(1)
+
+               # 2) actual read with error‐catching
+               try:
+                   with h5py.File(wf, "r") as h5_in:
+                       # do your merging here…
+                       pass
+               except OSError as e:
+                   logger.critical(f"Failed to open {wf}: {e}")
+                   sys.exit(1)
+       logger.info("All worker files merged successfully")
+   ```
+
+2)  Atomically write your worker output so you never leave behind a half‐written file.  The trick is to write to a temporary name, fsync it, and then `os.replace()` it into place.
+
+   ```python
+   def write_worker(seed, data, outpath):
+       tmp = outpath + ".part"
+       with h5py.File(tmp, "w") as h5:
+           # ... write your datasets ...
+           h5.flush()
+           os.fsync(h5.id)   # Unix only: force buffer to disk
+       os.replace(tmp, outpath)
+   ```
+   
+   Now you are guaranteed that any file named `outpath` is 100% complete and never half a write.
+
+3)  If you are using a `multiprocessing.Pool`, make the worker itself _raise_ if something went wrong.  That way the Pool’s `map()` or `imap()` call will propagate the exception immediately, instead of silently writing a broken file and you only discovering it at join time.  
+
+   ```python
+   def worker(seed):
+       outpath = f"worker_{seed}.h5"
+       try:
+           # … do your compute, write_worker(), etc. …
+           write_worker(seed, result, outpath)
+           # optional sanity‐check: try to reopen it
+           with h5py.File(outpath, "r") as h5:
+               # perhaps verify a dataset or attribute exists
+               _ = h5["some_expected_dataset"][()]
+       except Exception as e:
+           # If anything goes wrong, kill the whole pool:
+           raise RuntimeError(f"Seed {seed} failed: {e}")
+
+   if __name__ == "__main__":
+       from multiprocessing import Pool
+       seeds = list(range(50))
+       with Pool() as pool:
+           # imap_unordered will raise as soon as one worker raises
+           for _ in pool.imap_unordered(worker, seeds):
+               pass
+   ```
+   
+Putting it all together:
+
+  •  **Worker** writes atomically to `.part`, then renames, then re-opens to verify integrity.  
+  •  If the worker hits any error it re-raises, causing your Pool to terminate immediately.  
+  •  **Join** phase double-checks file existence and size, wraps every `h5py.File(...)` in a try/except that calls `sys.exit(1)` on the first bad file.  
+
+With these three patterns in place you will never get to “Completed 2999/3000” and then blow up—you will detect the bad file as soon as it is written (or fails to write) and abort cleanly.

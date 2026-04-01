@@ -1,0 +1,144 @@
+### Diagnosis of the Issue
+
+You are absolutely correct: **the joining operation is what killed the script.**
+
+Here is exactly what happened:
+1. Your multiprocessing pool ran 3000 tasks. 
+2. As the log states (`Completed 2999/3000 optimizations successfully`), **exactly one task failed** during the optimization phase.
+3. When that one task failed, it likely created an empty file (0 bytes) or an incompletely written file before crashing.
+4. Your script then moved to the joining phase, iterating through the list of worker HDF5 files. 
+5. When it attempted to open the file belonging to the failed task using `h5py.File(worker_file, 'r')`, `h5py` looked for the standard HDF5 "file signature" (header). Because the file was empty or corrupted, it threw the `OSError: file signature not found`, crashing the entire joining process.
+
+---
+
+### Part 1: How to Recover Your Data (Don't delete those files!)
+
+**Good news:** You haven't lost your 9.5 hours of work! You have 2999 perfectly valid `.h5` files sitting in your directory. 
+
+You can write a quick standalone script to find the bad file, remove it from the list, and merge the rest. 
+
+Run this in your terminal or a Jupyter notebook to find the culprit:
+```python
+import os
+import glob
+import h5py
+
+# Point this to the directory containing your worker files
+worker_files = glob.glob("/path/to/your/worker/files/*.h5")
+
+bad_files = []
+for f in worker_files:
+    # h5py.is_hdf5 is a safe way to check without crashing
+    if not os.path.exists(f) or os.path.getsize(f) == 0 or not h5py.is_hdf5(f):
+        bad_files.append(f)
+
+print(f"Found {len(bad_files)} bad files:")
+for bf in bad_files:
+    print(bf)
+    # You can safely delete these manually or via python
+```
+Once you delete the bad file(s), you can run a script that *just* does the joining operation on the remaining 2999 files.
+
+---
+
+### Part 2: Modifying the Script for Future Runs
+
+To ensure this error is detected reliably and stops cleanly (or better yet, handles it gracefully), you should use `h5py.is_hdf5()` to validate files *before* opening them.
+
+Here is how you should modify lines 447+ in `precompute_farm_layouts.py`.
+
+#### Option A: Stop cleanly if *any* file is invalid (As requested)
+This will catch the bad file, print a clear error, and exit without throwing an ugly traceback.
+
+```python
+import os
+import h5py
+import logging
+import sys
+
+def main():
+    # ... [previous multiprocessing code] ...
+    
+    logging.info(f"Starting to merge {len(worker_files)} files...")
+    
+    # 1. Pre-validate all files before starting the merge
+    invalid_files = []
+    for worker_file in worker_files:
+        if not os.path.exists(worker_file):
+            invalid_files.append((worker_file, "File does not exist"))
+        elif os.path.getsize(worker_file) == 0:
+            invalid_files.append((worker_file, "File is empty (0 bytes)"))
+        elif not h5py.is_hdf5(worker_file):
+            invalid_files.append((worker_file, "Invalid HDF5 file signature"))
+            
+    # 2. If any files are bad, stop cleanly
+    if invalid_files:
+        logging.error("Merge aborted! The following worker files are invalid:")
+        for f, reason in invalid_files:
+            logging.error(f" - {f}: {reason}")
+        sys.exit(1) # Exit cleanly with an error code
+
+    # 3. Safe to merge
+    # (Your existing merge logic goes here)
+    # with h5py.File(master_file, 'w') as h5_out:
+    #     for worker_file in worker_files:
+    #         with h5py.File(worker_file, 'r') as h5_in:
+    #             ...
+```
+
+#### Option B: Skip bad files and salvage the rest (Highly Recommended)
+When running for 50 seeds (which will take days), you **do not** want a 40-hour job to crash at the very end just because Seed #42 had a math error. It is much better to skip the bad file, merge the successful ones, and log which ones failed so you can rerun just those later.
+
+```python
+import os
+import h5py
+import logging
+
+def main():
+    # ... [previous multiprocessing code] ...
+    
+    # (Assume h5_out is your master file being written to)
+    # with h5py.File(master_file, 'w') as h5_out:
+    
+    successful_merges = 0
+    failed_merges = 0
+    
+    for worker_file in worker_files:
+        # 1. Check if file is valid
+        if not os.path.exists(worker_file) or not h5py.is_hdf5(worker_file):
+            logging.warning(f"SKIPPING invalid or missing worker file: {worker_file}")
+            failed_merges += 1
+            continue # Skip to the next file!
+            
+        # 2. Open and merge
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... YOUR MERGE LOGIC HERE ...
+                successful_merges += 1
+        except Exception as e:
+            logging.error(f"Unexpected error merging {worker_file}: {e}")
+            failed_merges += 1
+            continue
+
+    logging.info(f"Merge complete. Successfully merged: {successful_merges}, Failed/Skipped: {failed_merges}")
+```
+
+### Pro-Tip for Multiprocessing with Files
+To prevent bad files from even existing in the first place, have your worker functions write to a temporary file, and only rename it to the final `.h5` extension if the optimization succeeds:
+
+```python
+# Inside your worker function:
+temp_file = f"{final_filename}.tmp"
+try:
+    with h5py.File(temp_file, 'w') as f:
+        # do optimization and save data
+        pass
+    # If we reach here, it succeeded! Rename it.
+    os.rename(temp_file, final_filename)
+except Exception as e:
+    # If it fails, clean up the broken temp file
+    if os.path.exists(temp_file):
+        os.remove(temp_file)
+    raise e
+```
+This guarantees that any `.h5` file on your disk is 100% complete and uncorrupted.

@@ -1,0 +1,106 @@
+You have actually already diagnosed the root cause of your problem: one of your 3 000 worker HDF5-files was never written (or got zero-bytes written) and so when you go back at the end and try to re-open it in read mode, h5py plaintively tells you “file signature not found.”  Because your “collector” loop just stumbles straight into the exception, you get a full Python traceback instead of a nice clean exit, and worst of all your final exit code is zero (so any upstream job scheduler will think you succeeded)!
+
+The cure is two–fold:
+
+ 1.  Make each worker write “atomically” (so half­written files are either 100 % there or not there at all).  
+ 2.  Before you do your final merge, **validate** every single worker output and cleanly abort (with a non–zero exit code) if even one is missing or corrupt.
+
+Here is a sketch of what that might look like:
+
+```python
+import os
+import sys
+import logging
+import h5py
+
+logger = logging.getLogger("precompute_farm")
+
+def write_worker_file_safely(tmp_path, final_path, do_compute):
+    """
+    do_compute() must write its results into tmp_path as a valid HDF5.
+    When it returns, we rename tmp_path → final_path atomically.
+    """
+    # 1) Run the computation and write everything into a .part file
+    try:
+        with h5py.File(tmp_path, 'w') as h5:
+            do_compute(h5)
+            h5.flush()
+            # optionally os.fsync(h5.fid)  # if you really want to push to disk
+    except Exception:
+        # writer blew up — make sure we don't leave a zero-byte file behind
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    # 2) Atomic rename when we know tmp_path is a valid HDF5
+    os.replace(tmp_path, final_path)
+    logger.info("Wrote worker file %s", final_path)
+
+
+def validate_all_worker_files(worker_files):
+    bad = []
+    for f in worker_files:
+        # 1) does it exist at all?
+        if not os.path.exists(f):
+            bad.append((f, "does not exist"))
+            continue
+
+        # 2) is it a syntactically valid HDF5?
+        try:
+            if not h5py.is_hdf5(f):
+                bad.append((f, "h5py.is_hdf5() returned False"))
+            else:
+                # optional: try opening it
+                with h5py.File(f, 'r'):
+                    pass
+        except Exception as e:
+            bad.append((f, str(e)))
+
+    if bad:
+        for f, reason in bad:
+            logger.error("» Bad worker file %s: %s", f, reason)
+        sys.exit(1)   # non-zero signals failure to your batch system
+
+
+def main():
+    # … your code that launches the 3000 optimizations in parallel …  
+    # Let’s say you write them into worker_files = [“work_0001.h5”, …]
+
+    # one final sanity–check pass before you open them all in read mode
+    validate_all_worker_files(worker_files)
+
+    # if we get here, all 3000 files are present and readable,
+    # so we can safely loop and merge them
+    with h5py.File("final_merged.h5", "w") as fout:
+        for f in worker_files:
+            with h5py.File(f, 'r') as hin:
+                # copy groups or datasets from hin → fout
+                pass
+
+    logger.info("All done!")
+    sys.exit(0)  # success
+
+if __name__ == "__main__":
+    main()
+```
+
+Key points:
+
+1.  **Atomic writes**  
+    By writing first to a temporary filename (e.g. `farm_1234.seed_56.h5.part`) and only moving it into place _after_ the file is really closed and flushed, you guarantee you either have a complete, valid HDF5 file or you have no file at all.  You will never see a zero-byte or half-written file.
+
+2.  **Validation pass**  
+    Before you even start your final loop you do
+    ```python
+       if not os.path.exists(f):
+           … fail …
+       if not h5py.is_hdf5(f):
+           … fail …
+       # optional: actually open it in “r” mode  
+    ```
+    This let’s you catch any missing or corrupt file _before_ you do the big merge.  
+
+3.  **Clean exit**  
+    When you detect a bad file, you call `sys.exit(1)` (or raise `SystemExit(1)`) so that the process terminates immediately with a non-zero exit code.  This is easily visible to your batch system or shell wrapper, and you no longer get a 10-page Python traceback littering your logs.
+
+With the above changes you will never “silently” continue in the face of a missing or corrupt HDF5, you will instead fail early and cleanly, making debugging and re-runs a lot simpler.

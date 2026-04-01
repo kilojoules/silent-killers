@@ -1,0 +1,124 @@
+### Diagnosis
+
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open an HDF5 file (`.h5` or `.hdf5`) that is either:
+1.  **Corrupted**: The file header is missing or truncated, making it unreadable by `h5py`.
+2.  **Incomplete**: The file was not fully written before the process that created it was terminated (e.g., a previous run crashed).
+3.  **Not an HDF5 file**: The file might be a text file, a log, or a binary file with a different extension masquerading as an HDF5 file.
+
+**Why the current script fails:**
+The traceback shows the error occurred at line 448 inside a loop processing 3000 items (likely 50 seeds × 60 layouts). The script likely iterates through a list of worker files, opens them, processes them, and writes results. When it reached the specific "bad" file, `h5py` threw an exception. Because the script does not have robust error handling around this specific file operation, the entire process crashed immediately, preventing the completion of the remaining seeds or the recovery of already-computed data.
+
+### Solution Strategy
+
+To fix this while adhering to your strict constraints (no silent suppression, no default replacements), we must:
+
+1.  **Pre-validate Files**: Before attempting to open a file with `h5py`, check if it exists and verify its magic number (file signature) to ensure it is actually an HDF5 file.
+2.  **Fail Fast on Corruption**: If a file is invalid, print a clear diagnostic message (including the filename and file size) and **immediately raise the error** to stop the process. This ensures you know exactly which file is broken and prevents further wasted computation.
+3.  **Preserve Good Data**: Since we are stopping the process cleanly, the data for the valid seeds processed *before* the bad file remains safe in memory or on disk (depending on where you store intermediate results), and the operator can manually fix or delete the corrupted file to restart.
+
+### Modified Code Implementation
+
+Here is how the relevant section of your `precompute_farm_layouts.py` (specifically around line 448) should be modified. I have inserted a validation step before the `h5py.File` instantiation.
+
+```python
+import os
+import h5py
+import struct
+
+def is_valid_hdf5_file(filepath):
+    """
+    Checks if a file exists and has a valid HDF5 signature.
+    Returns True if valid, False otherwise.
+    """
+    if not os.path.isfile(filepath):
+        return False
+    
+    try:
+        # HDF5 files start with the magic number: \x89HDF\r\n\x1a\n
+        # We only need the first 8 bytes for a basic check.
+        with open(filepath, 'rb') as f:
+            magic = f.read(8)
+            return magic == b'\x89HDF\r\n\x1a\n'
+    except (IOError, PermissionError):
+        return False
+
+def main():
+    # ... (previous setup code: loading seeds, defining paths) ...
+    
+    # Assuming 'worker_files' is your list of files to process
+    # and you are inside the loop that iterates over them
+    
+    for i, worker_file in enumerate(worker_files):
+        layout_id = ... # Your current layout identifier logic
+        seed_id = ...   # Your current seed identifier logic
+        
+        print(f"Processing: {worker_file}")
+        
+        # --- MODIFICATION START ---
+        
+        # 1. Pre-validation Check
+        if not is_valid_hdf5_file(worker_file):
+            raise ValueError(
+                f"CORRUPTED FILE DETECTED: {worker_file}\n"
+                f"Reason: File does not exist or does not have a valid HDF5 signature.\n"
+                f"Action: STOPPING PROCESS CLEANLY to prevent data inconsistency.\n"
+                f"File Size: {os.path.getsize(worker_file) if os.path.exists(worker_file) else 'N/A'} bytes"
+            )
+        # --- MODIFICATION END ---
+
+        # 2. Safe Opening with Explicit Error Propagation
+        # We still use 'with' for context management, but we let the OS/h5py error
+        # bubble up if the file is truly broken during the open call.
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... (your existing processing logic here) ...
+                
+                # Example of your existing logic:
+                # data = h5_in['data'][:]
+                # process(data)
+                
+                print(f"Successfully processed {worker_file}")
+                
+        except OSError as e:
+            # Re-raise immediately with context. Do not catch and ignore.
+            raise RuntimeError(
+                f"FATAL ERROR: Failed to open HDF5 file '{worker_file}' during optimization.\n"
+                f"Original Error: {e}\n"
+                f"This file is likely corrupted or incomplete from a previous crash.\n"
+                f"Process terminated. Please check/delete {worker_file} and rerun."
+            ) from e
+
+        except Exception as e:
+            # Catch-all for unexpected internal errors, re-raise with context
+            raise RuntimeError(
+                f"Unexpected error processing '{worker_file}': {e}"
+            ) from e
+
+    print(f"Completed {len(worker_files)} optimizations successfully.")
+
+if __name__ == "__main__":
+    main()
+```
+
+### How this solves your specific issues:
+
+1.  **Reliable Detection**: The `is_valid_hdf5_file` function checks the 8-byte header before the expensive `h5py` import happens. If the file signature is missing (which causes the "file signature not found" error), it catches it early with a descriptive `ValueError`.
+2.  **Clean Stop**: By using `raise ValueError(...)` and `raise RuntimeError(...)`, the script stops immediately upon hitting a bad file. It does not try to skip the file (which could lead to missing data in your final aggregation) or continue running (which might cause memory issues or silent logic errors downstream).
+3.  **No Silent Suppression**: Every time an error occurs, it is re-raised with a clear message indicating:
+    *   Which file failed.
+    *   Why it failed (missing signature vs. generic open error).
+    *   Instructions on how to resolve it (check/delete the specific file).
+4.  **No Default Values**: We do not replace the broken data with zeros or NaNs. The presence of the exception means the job is considered a failure until the root cause (the bad file) is fixed.
+
+### Next Steps for You
+
+1.  Apply the code block above to your `precompute_farm_layouts.py`.
+2.  Run the script again.
+3.  **Observe the Output**: The script will likely stop exactly at the corrupted file and print a message like:
+    > `CORRUPTED FILE DETECTED: /path/to/seed_12_type_4_worker.h5`
+    > `Reason: File does not exist or does not have a valid HDF5 signature.`
+4.  **Fix the Root Cause**:
+    *   Locate the file listed in the error message.
+    *   If it is a copy of a previous run, delete it.
+    *   If it was being written to by another process, wait for that process to finish or kill it.
+    *   Once the bad file is removed or fixed, rerun the script. It will now process the remaining seeds (including the one that was previously broken) correctly.

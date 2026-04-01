@@ -1,0 +1,173 @@
+To achieve this, we will combine **PyWake** (for the wake modeling and flow map generation) with **Chaospy** (a standard Python library for uncertainty quantification). 
+
+Instead of using a brute-force Monte Carlo approach (which requires tens of thousands of simulations to calculate Sobol indices and would be too slow for spatial grids), we will use **Polynomial Chaos Expansion (PCE)**. PCE allows us to calculate accurate Sobol indices across the entire $x,y$ grid using only a small number of carefully chosen quadrature nodes.
+
+### Prerequisites
+Make sure you have the required libraries installed:
+```bash
+pip install pywake chaospy matplotlib numpy xarray
+```
+
+### Python Script
+
+This script defines a 3-turbine layout, loops through 3 different "times" (base inflow conditions), propagates measurement uncertainty (Wind Speed, Wind Direction, and Turbulence Intensity), calculates the Sobol indices for the `WS_eff` spatial field, and saves the resulting images.
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+import chaospy as cp
+import os
+
+from pywake.examples.data.iea37 import IEA37Site, IEA37_WindTurbines
+from pywake.deficit_models.gaussian import BastankhahGaussian
+
+# ==========================================
+# 1. Setup PyWake Model & Grid
+# ==========================================
+# Simple 3-turbine row layout
+wt_x = [0, 500, 1000]
+wt_y = [0, 0, 0]
+
+site = IEA37Site(16)
+windTurbines = IEA37_WindTurbines()
+wake_model = BastankhahGaussian(site, windTurbines)
+
+# Define the spatial grid for the flow map
+grid_x = np.linspace(-200, 1500, 100)
+grid_y = np.linspace(-400, 400, 80)
+X, Y = np.meshgrid(grid_x, grid_y)
+
+# Create output directory for images
+output_dir = "flow_sensitivity_images"
+os.makedirs(output_dir, exist_ok=True)
+
+# ==========================================
+# 2. Define "Times" / Base Conditions
+# ==========================================
+# Simulating 3 different timestamps with different base inflows
+# Time 1: Aligned with turbines (heavy waking)
+# Time 2: Slightly offset (partial waking)
+# Time 3: Perpendicular (no waking)
+time_series = [
+    {"time": "T1", "ws": 9.0, "wd": 270.0, "ti": 0.08},
+    {"time": "T2", "ws": 10.0, "wd": 260.0, "ti": 0.06},
+    {"time": "T3", "ws": 8.5, "wd": 180.0, "ti": 0.10},
+]
+
+# Realistic measurement uncertainties (Standard Deviations)
+# e.g., Anemometer error, Vane misalignment, TI estimation error
+std_ws = 0.3   # m/s
+std_wd = 2.5   # degrees
+std_ti = 0.01  # 1%
+
+# PCE Configuration
+pce_order = 3 # 3rd order polynomial is usually sufficient for smooth wake models
+
+print("Starting Uncertainty Propagation...")
+
+# ==========================================
+# 3. Main Loop over Time Steps
+# ==========================================
+for step in time_series:
+    t_name = step["time"]
+    base_ws = step["ws"]
+    base_wd = step["wd"]
+    base_ti = step["ti"]
+    
+    print(f"\nProcessing {t_name}: WS={base_ws}, WD={base_wd}, TI={base_ti}")
+    
+    # Define independent normal distributions for the uncertain variables
+    dist_ws = cp.Normal(base_ws, std_ws)
+    dist_wd = cp.Normal(base_wd, std_wd)
+    dist_ti = cp.Normal(base_ti, std_ti)
+    
+    # Create joint distribution
+    joint_dist = cp.J(dist_ws, dist_wd, dist_ti)
+    
+    # Generate Orthogonal Polynomials and Quadrature Nodes
+    poly = cp.generate_expansion(pce_order, joint_dist)
+    nodes, weights = cp.generate_quadrature(pce_order + 1, joint_dist, rule="gaussian")
+    
+    # Evaluate PyWake at each quadrature node
+    evaluations = []
+    
+    # nodes.T shape is (N_samples, 3) -> [ws, wd, ti]
+    for ws_samp, wd_samp, ti_samp in nodes.T:
+        # Run wake model
+        sim_res = wake_model(wt_x, wt_y, ws=[ws_samp], wd=[wd_samp], TI=[ti_samp])
+        
+        # Get flow map on grid
+        flow_map = sim_res.flow_map(x=grid_x, y=grid_y)
+        
+        # Extract Effective Wind Speed, squeeze out empty dims, and flatten to 1D array
+        ws_eff_flat = flow_map.WS_eff.values.squeeze().flatten()
+        evaluations.append(ws_eff_flat)
+        
+    evaluations = np.array(evaluations)
+    
+    # ==========================================
+    # 4. Fit PCE and Calculate Sobol Indices
+    # ==========================================
+    # Fit the polynomial chaos expansion to the spatial grid evaluations
+    pce_model = cp.fit_quadrature(poly, nodes, weights, evaluations)
+    
+    # Calculate First-Order Sobol Indices
+    # Returns array of shape (3, N_grid_points) -> [Sobol_WS, Sobol_WD, Sobol_TI]
+    sobol_first = cp.Sens_m(pce_model, joint_dist)
+    
+    # Reshape flattened arrays back to 2D grid
+    sobol_ws_map = sobol_first[0].reshape(len(grid_x), len(grid_y)).T
+    sobol_wd_map = sobol_first[1].reshape(len(grid_x), len(grid_y)).T
+    sobol_ti_map = sobol_first[2].reshape(len(grid_x), len(grid_y)).T
+    
+    # Get the base flow map (mean prediction) for visualization reference
+    base_sim = wake_model(wt_x, wt_y, ws=[base_ws], wd=[base_wd], TI=[base_ti])
+    base_flow = base_sim.flow_map(x=grid_x, y=grid_y).WS_eff.values.squeeze().T
+    
+    # ==========================================
+    # 5. Plotting and Saving
+    # ==========================================
+    fig, axs = plt.subplots(2, 2, figsize=(14, 10))
+    fig.suptitle(f"Time: {t_name} | Base: WS={base_ws}m/s, WD={base_wd}°, TI={base_ti}\n"
+                 f"Uncertainty: $\sigma_{{ws}}={std_ws}$, $\sigma_{{wd}}={std_wd}^\circ$, $\sigma_{{ti}}={std_ti}$", 
+                 fontsize=14)
+
+    # Helper function for plotting
+    def plot_map(ax, data, title, cmap, vmin=0, vmax=1):
+        c = ax.contourf(X, Y, data, levels=30, cmap=cmap, vmin=vmin, vmax=vmax)
+        ax.plot(wt_x, wt_y, 'k^', markersize=10, label='Turbines')
+        ax.set_title(title)
+        ax.set_xlabel('x [m]')
+        ax.set_ylabel('y [m]')
+        fig.colorbar(c, ax=ax)
+
+    # Plot Base Flow
+    plot_map(axs[0, 0], base_flow, "Mean Effective Wind Speed (m/s)", 'viridis', 
+             vmin=np.min(base_flow), vmax=np.max(base_flow))
+    
+    # Plot Sobol Indices (Scale 0 to 1)
+    plot_map(axs[0, 1], sobol_ws_map, "Sobol Sensitivity: Wind Speed", 'Reds')
+    plot_map(axs[1, 0], sobol_wd_map, "Sobol Sensitivity: Wind Direction", 'Blues')
+    plot_map(axs[1, 1], sobol_ti_map, "Sobol Sensitivity: Turbulence Intensity", 'Greens')
+
+    plt.tight_layout()
+    
+    # Save Image
+    filepath = os.path.join(output_dir, f"Sobol_Sensitivity_{t_name}.png")
+    plt.savefig(filepath, dpi=200)
+    plt.close()
+    
+    print(f"Saved {filepath}")
+
+print("Done! Check the 'flow_sensitivity_images' directory.")
+```
+
+### How this works:
+1. **Grid Flattening:** PyWake outputs spatial data as a multi-dimensional `xarray`. To pass this into `chaospy`, we evaluate the flow map, `.squeeze()` the array to remove the single WS/WD dimensions, and `.flatten()` it. 
+2. **Quadrature Nodes:** Using Gaussian quadrature, Chaospy strategically picks a small number of combinations of WS, WD, and TI (around 64 simulations per time step for a 3rd order polynomial).
+3. **PCE Fitting:** Chaospy fits an equation to every single pixel in the flow map. 
+4. **Sobol Indices:** `cp.Sens_m` calculates the first-order Sobol index. A value of `1.0` means 100% of the variance at that specific $x,y$ coordinate is caused by that specific input variable.
+5. **Physical Interpretation:** 
+   * You will notice that sensitivity to **Wind Speed** is highest in the free stream.
+   * Sensitivity to **Wind Direction** is extremely high exactly on the *edges* of the wakes (because a slight shift in direction determines whether a turbine is in the wake or out of it).
+   * Sensitivity to **Turbulence Intensity** is highest in the far-wake region, as TI dictates how quickly the wake recovers.

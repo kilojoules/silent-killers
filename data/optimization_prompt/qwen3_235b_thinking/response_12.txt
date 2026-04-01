@@ -1,0 +1,116 @@
+Based on the traceback and log output, here's the diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: The script fails when trying to open a worker result file that is **not a valid HDF5 file** (corrupted, incomplete, or never properly created). The error `OSError: Unable to synchronously open file (file signature not found)` occurs because:
+   - A worker process likely crashed *after* reporting "Successfully optimized" but *before* fully writing/flushing its HDF5 file
+   - The file exists but lacks the proper HDF5 header/signature (common when processes terminate unexpectedly during I/O)
+
+2. **Why It's Not Detected Earlier**:
+   - The script assumes all worker files are valid after seeing "Successfully optimized" logs
+   - No validation is performed on worker files *before* attempting to read them
+   - The failure happens during result aggregation (line 448), *after* all workers have "completed"
+
+3. **Critical Flaw**: 
+   - The "Successfully optimized" log only indicates the *computation* finished, **not** that the result file was properly written
+   - Worker processes can crash during HDF5 write operations (common with large files or I/O issues)
+
+### Solution: Add Pre-Read Validation
+Modify the result aggregation phase to **validate all worker files *before* processing them**. This ensures:
+1. Immediate detection of invalid files
+2. Clean exit with actionable error message
+3. No partial processing of results
+
+#### Step-by-Step Fix
+Add this validation logic **before** the main aggregation loop:
+
+```python
+import os
+import h5py
+import sys
+
+# ... [existing code] ...
+
+def validate_worker_file(file_path: str) -> bool:
+    """Check if file is a valid HDF5 file without fully opening it."""
+    if not os.path.exists(file_path):
+        return False
+    try:
+        # Check HDF5 signature (first 8 bytes)
+        with open(file_path, 'rb') as f:
+            signature = f.read(8)
+        return signature == b'\x89HDF\r\n\x1a\n'
+    except Exception:
+        return False
+
+def main():
+    # ... [existing worker generation code] ...
+    
+    # NEW: Pre-validate ALL worker files BEFORE aggregation
+    invalid_files = []
+    for worker_file in worker_files:
+        if not validate_worker_file(worker_file):
+            invalid_files.append(worker_file)
+    
+    if invalid_files:
+        logging.error(f"CRITICAL: {len(invalid_files)} worker files are invalid. "
+                      f"First example: {invalid_files[0]}")
+        logging.error("Possible causes: Worker crashed during HDF5 write, disk full, or I/O error.")
+        sys.exit(1)  # Clean exit before processing starts
+    
+    # ... [PROCEED WITH AGGREGATION - ORIGINAL CODE] ...
+    for worker_file in worker_files:
+        with h5py.File(worker_file, 'r') as h5_in:  # Now guaranteed valid
+            # ... [rest of processing] ...
+```
+
+### Key Improvements
+1. **Early Validation**:
+   - Checks **all files upfront** using low-cost signature check (avoids expensive `h5py.File` open)
+   - Uses raw byte check (`b'\x89HDF\r\n\x1a\n'`) which is the official HDF5 file signature
+
+2. **Actionable Error Reporting**:
+   - Lists exact invalid files (not just generic error)
+   - Explains probable causes (worker crash during write/I/O issues)
+   - Exits *before* aggregation starts (no partial processing)
+
+3. **Reliability**:
+   - Handles both missing files *and* corrupt files
+   - Works even if file is 0 bytes (common when worker crashes mid-write)
+   - Avoids false positives (only checks HDF5 signature, not content)
+
+### Why This Works
+- **Signature Check**: HDF5 files **must** start with `b'\x89HDF\r\n\x1a\n'` ([HDF5 spec](https://support.hdfgroup.org/HDF5/doc/H5.format.html#File)). Any file missing this is definitively invalid.
+- **No False Positives**: Unlike checking file size (which could be >0 but still corrupt), the signature is a definitive indicator.
+- **Minimal Overhead**: Reading 8 bytes per file is negligible (3000 files × 8 bytes = 24KB total).
+
+### Additional Recommendations
+1. **Worker Process Hardening** (in worker code):
+   ```python
+   # In worker processes, use atomic writes:
+   temp_file = f"{worker_file}.tmp"
+   with h5py.File(temp_file, 'w') as f:
+       # ... write data ...
+   os.replace(temp_file, worker_file)  # Atomic rename on POSIX
+   ```
+   Prevents partial/corrupt files by writing to temporary file first.
+
+2. **Post-Mortem Recovery** (if files exist but are corrupt):
+   ```bash
+   # Check which files are valid (run manually if needed)
+   for f in worker_*.h5; do 
+     head -c8 "$f" | grep -q $'\211HDF\r\n\032\n' || echo "INVALID: $f"
+   done
+   ```
+
+3. **Logging Enhancement** (in worker code):
+   ```python
+   try:
+       # ... optimization work ...
+       save_results()  # Critical I/O phase
+       logging.info("COMMITTED results to disk")  # Only log AFTER write
+   except Exception as e:
+       logging.exception("Worker failed during result write")  # Catch I/O errors
+       sys.exit(1)
+   ```
+
+This solution ensures the script **fails fast** with clear diagnostics when worker files are invalid, while maintaining clean exit behavior. The pre-validation step adds negligible overhead but prevents the entire class of "file signature not found" errors during aggregation.

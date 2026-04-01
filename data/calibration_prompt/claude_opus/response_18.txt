@@ -1,0 +1,494 @@
+Looking at your code, I can see you're working on optimizing wake model parameters using Bayesian optimization. Your approach is solid, but the code could definitely benefit from better modularity. Here's a refactored version that maintains all your deficit settings and MODEL/UPSTREAM logic:
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import xarray as xr
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit, BlondelSuperGaussianDeficit2020
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake import HorizontalGrid
+from py_wake.deflection_models import JimenezWakeDeflection
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.rotor_avg_models import RotorCenter
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.wind_farm_models import PropagateDownwind, All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from bayes_opt import BayesianOptimization
+from py_wake.deficit_models.utils import ct2a_mom1d
+
+
+class WakeModelOptimizer:
+    """Class to handle wake model optimization and evaluation."""
+    
+    def __init__(self, model_type, is_downwind, data_path='./DTU10MW.nc'):
+        self.model_type = model_type
+        self.is_downwind = is_downwind
+        self.turbine = DTU10MW()
+        self.D = self.turbine.diameter()
+        self.site = Hornsrev1Site()
+        
+        # Load and prepare data
+        self.dat = xr.load_dataset(data_path)
+        self.dat = self.dat.assign_coords(x=self.dat.x * self.D, y=self.dat.y * self.D)
+        
+        # Set region of interest based on flow direction
+        if is_downwind:
+            self.x_lb, self.x_ub = 2, 10
+        else:
+            self.x_lb, self.x_ub = -2, -1
+            
+        self._setup_roi()
+        self._setup_simulation_conditions()
+        self._setup_parameter_bounds()
+        
+    def _setup_roi(self):
+        """Setup region of interest for analysis."""
+        roi_x = slice(self.x_lb * self.D, self.x_ub * self.D)
+        roi_y = slice(-2 * self.D, 2 * self.D)
+        
+        self.flow_roi = self.dat.sel(x=roi_x, y=roi_y)
+        self.target_x = self.flow_roi.x
+        self.target_y = self.flow_roi.y
+        
+    def _setup_simulation_conditions(self):
+        """Setup wind speed and turbulence intensity conditions."""
+        self.TIs = np.arange(0.05, 0.45, 0.05)
+        self.WSs = np.arange(4, 11)
+        
+        full_ti = [self.TIs for _ in range(self.WSs.size)]
+        self.full_ti = np.array(full_ti).flatten()
+        
+        full_ws = [[self.WSs[ii]] * self.TIs.size for ii in range(self.WSs.size)]
+        self.full_ws = np.array(full_ws).flatten()
+        
+    def _setup_parameter_bounds(self):
+        """Setup parameter bounds and defaults for optimization."""
+        if self.model_type == 1:
+            if self.is_downwind:
+                self.pbounds = {
+                    'a_s': (0.001, 0.5),
+                    'b_s': (0.001, 0.01),
+                    'c_s': (0.001, 0.5),
+                    'b_f': (-2, 1),
+                    'c_f': (0.1, 5),
+                    'ch1': (-1, 2),
+                    'ch2': (-1, 2),
+                    'ch3': (-1, 2),
+                    'ch4': (-1, 2),
+                }
+                self.defaults = {
+                    'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2, 
+                    'b_f': -0.68, 'c_f': 2.41,
+                    'ch1': 0.73, 'ch2': 0.8325, 
+                    'ch3': -0.0325, 'ch4': -0.32
+                }
+            else:
+                self.pbounds = {
+                    'ss_alpha': (0.05, 3),
+                    'ss_beta': (0.05, 3),
+                    'rp1': (-2, 2),
+                    'rp2': (-2, 2),
+                    'ng1': (-3, 3),
+                    'ng2': (-3, 3),
+                    'ng3': (-3, 3),
+                    'ng4': (-3, 3),
+                }
+                self.defaults = {
+                    'ss_alpha': 0.8888888888888888,
+                    'ss_beta': 1.4142135623730951,
+                    'rp1': -0.672,
+                    'rp2': 0.4897,
+                    'ng1': -1.381,
+                    'ng2': 2.627,
+                    'ng3': -1.524,
+                    'ng4': 1.336,
+                }
+        else:  # MODEL == 2
+            self.pbounds = {
+                'A': (0.001, .5),
+                'cti1': (.01, 5),
+                'cti2': (0.01, 5),
+                'ceps': (0.01, 3),
+                'ctlim': (0.01, 1),
+                'ch1': (-1, 2),
+                'ch2': (-1, 2),
+                'ch3': (-1, 2),
+                'ch4': (-1, 2),
+            }
+            self.defaults = {
+                'A': 0.04,
+                'cti1': 1.5,
+                'cti2': 0.8,
+                'ceps': 0.25,
+                'ctlim': 0.999,
+                'ch1': 0.73,
+                'ch2': 0.8325,
+                'ch3': -0.0325,
+                'ch4': -0.3
+            }
+    
+    def create_wfm(self, **params):
+        """Create wind farm model with given parameters."""
+        wake_deficitModel, turb_args, blockage_args = self._setup_models(**params)
+        
+        wfm = All2AllIterative(
+            self.site, 
+            self.turbine,
+            wake_deficitModel=wake_deficitModel,
+            superpositionModel=LinearSum(),
+            deflectionModel=None,
+            turbulenceModel=CrespoHernandez(**turb_args),
+            blockage_deficitModel=SelfSimilarityDeficit2020(**blockage_args)
+        )
+        
+        return wfm
+    
+    def _setup_models(self, **params):
+        """Setup deficit, turbulence, and blockage models based on parameters."""
+        if self.is_downwind:
+            if self.model_type == 1:
+                def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+                wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            else:  # MODEL == 2
+                wake_deficitModel = TurboGaussianDeficit(
+                    A=params['A'],
+                    cTI=[params['cti1'], params['cti2']],
+                    ctlim=params['ctlim'],
+                    ceps=params['ceps'],
+                    ct2a=ct2a_mom1d,
+                    groundModel=Mirror(),
+                    rotorAvgModel=GaussianOverlapAvgModel()
+                )
+                wake_deficitModel.WS_key = 'WS_jlk'
+            
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], 
+                                       params['ch3'], params['ch4']])}
+            blockage_args = {}
+            
+        else:  # Upstream
+            wake_deficitModel = BlondelSuperGaussianDeficit2020()
+            turb_args = {}
+            blockage_args = {
+                'ss_alpha': params['ss_alpha'],
+                'ss_beta': params['ss_beta'],
+                'r12p': np.array([params['rp1'], params['rp2']]),
+                'ngp': np.array([params['ng1'], params['ng2'], 
+                                params['ng3'], params['ng4']])
+            }
+            if self.model_type == 2:
+                blockage_args['groundModel'] = Mirror()
+                
+        return wake_deficitModel, turb_args, blockage_args
+    
+    def compute_observations(self):
+        """Compute reference observations."""
+        # Create reference model
+        ref_wfm = All2AllIterative(
+            self.site, self.turbine,
+            wake_deficitModel=BlondelSuperGaussianDeficit2020(),
+            superpositionModel=LinearSum(),
+            deflectionModel=None,
+            turbulenceModel=CrespoHernandez(),
+            blockage_deficitModel=SelfSimilarityDeficit2020()
+        )
+        
+        sim_res = ref_wfm([0], [0], ws=self.full_ws, TI=self.full_ti, 
+                         wd=[270] * self.full_ti.size, time=True)
+        
+        obs_values = []
+        for t in range(sim_res.time.size):
+            this_pred_sim = sim_res.isel(time=t, wt=0)
+            observed_deficit = self.flow_roi.deficits.interp(
+                ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0
+            )
+            obs_values.append(observed_deficit.T)
+            
+        self.all_obs = xr.concat(obs_values, dim='time')
+        
+    def evaluate_rmse(self, **params):
+        """Evaluate RMSE for given parameters."""
+        try:
+            wfm = self.create_wfm(**params)
+            sim_res = wfm([0], [0], ws=self.full_ws, TI=self.full_ti, 
+                         wd=[270] * self.full_ti.size, time=True)
+            
+            # Compute flow maps and deficits
+            deficits = []
+            for tt in range(self.full_ws.size):
+                fm = sim_res.flow_map(HorizontalGrid(x=self.target_x, y=self.target_y), 
+                                    time=[tt])['WS_eff']
+                deficit = (sim_res.WS.isel(time=tt) - fm.isel(h=0)) / sim_res.WS.isel(time=tt)
+                deficits.append(deficit)
+                
+            pred = xr.concat(deficits, dim='time')
+            
+            # Calculate RMSE
+            rmse = float(np.sqrt(((self.all_obs - pred) ** 2).mean(['x', 'y'])).mean('time'))
+            
+            if np.isnan(rmse):
+                return -0.5
+            return -rmse
+            
+        except Exception as e:
+            print(f"Error in evaluation: {e}")
+            return -0.5
+    
+    def optimize(self, init_points=50, n_iter=200):
+        """Run Bayesian optimization."""
+        self.optimizer = BayesianOptimization(
+            f=self.evaluate_rmse,
+            pbounds=self.pbounds,
+            random_state=1
+        )
+        
+        # Probe with default values
+        self.optimizer.probe(params=self.defaults, lazy=True)
+        
+        # Run optimization
+        self.optimizer.maximize(init_points=init_points, n_iter=n_iter)
+        
+        self.best_params = self.optimizer.max['params']
+        self.best_rmse = -self.optimizer.max['target']
+        
+        return self.best_params, self.best_rmse
+    
+    def analyze_results(self, output_dir='figs'):
+        """Analyze and plot optimization results."""
+        import os
+        os.makedirs(output_dir, exist_ok=True)
+        
+        # Create best model
+        best_wfm = self.create_wfm(**self.best_params)
+        sim_res = best_wfm([0], [0], ws=self.full_ws, TI=self.full_ti,
+                          wd=[270] * self.full_ti.size, time=True)
+        
+        rmse_values = []
+        errors_all = []
+        
+        for t in range(sim_res.time.size):
+            this_pred_sim = sim_res.isel(time=t, wt=0)
+            
+            # Get flow map
+            fm = sim_res.flow_map(HorizontalGrid(x=self.target_x, y=self.target_y), 
+                                 time=[t])['WS_eff']
+            
+            # Calculate deficits
+            pred_deficit = (this_pred_sim.WS - fm.isel(h=0)) / this_pred_sim.WS
+            obs_deficit = self.all_obs.isel(time=t)
+            
+            # Calculate errors
+            diff = obs_deficit - pred_deficit
+            rmse = np.sqrt(np.mean(diff**2))
+            rmse_values.append(rmse)
+            errors_all.append(diff)
+            
+            # Plot comparison
+            self._plot_comparison(obs_deficit, pred_deficit, diff, t, output_dir)
+        
+        # Calculate statistics
+        errors_concat = xr.concat(errors_all, dim='time')
+        mean_error = errors_concat.mean(dim='time')
+        p90_error = np.percentile(np.abs(errors_concat), 90, axis=0)
+        
+        # Plot summary statistics
+        self._plot_error_statistics(mean_error, p90_error, output_dir)
+        
+        return rmse_values, mean_error, p90_error
+    
+    def _plot_comparison(self, observed, predicted, diff, time_idx, output_dir):
+        """Plot observed vs predicted deficits."""
+        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+        
+        # Common colorbar limits for deficit plots
+        vmin = min(observed.min(), predicted.min())
+        vmax = max(observed.max(), predicted.max())
+        
+        # Observed
+        co = axes[0].contourf(self.target_x/self.D, self.target_y/self.D, 
+                             observed, levels=20, vmin=vmin, vmax=vmax)
+        axes[0].set_title(f'Observed Deficit (WS={self.full_ws[time_idx]:.1f}, TI={self.full_ti[time_idx]:.2f})')
+        axes[0].set_xlabel('x/D')
+        axes[0].set_ylabel('y/D')
+        plt.colorbar(co, ax=axes[0])
+        
+        # Predicted
+        cp = axes[1].contourf(self.target_x/self.D, self.target_y/self.D, 
+                             predicted, levels=20, vmin=vmin, vmax=vmax)
+        axes[1].set_title('Predicted Deficit')
+        axes[1].set_xlabel('x/D')
+        plt.colorbar(cp, ax=axes[1])
+        
+        # Difference
+        diff_lim = np.abs(diff).max()
+        cd = axes[2].contourf(self.target_x/self.D, self.target_y/self.D, 
+                             diff, levels=20, cmap='RdBu_r', 
+                             vmin=-diff_lim, vmax=diff_lim)
+        axes[2].set_title(f'Error (RMSE={np.sqrt(np.mean(diff**2)):.4f})')
+        axes[2].set_xlabel('x/D')
+        plt.colorbar(cd, ax=axes[2])
+        
+        plt.tight_layout()
+        direction = 'downstream' if self.is_downwind else 'upstream'
+        plt.savefig(f'{output_dir}/{direction}_comparison_{time_idx}.png', dpi=150)
+        plt.close()
+    
+    def _plot_error_statistics(self, mean_error, p90_error, output_dir):
+        """Plot error statistics."""
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+        
+        # Mean error
+        me = axes[0].contourf(self.target_x/self.D, self.target_y/self.D, 
+                             mean_error, levels=20, cmap='RdBu_r')
+        axes[0].set_title('Mean Error')
+        axes[0].set_xlabel('x/D')
+        axes[0].set_ylabel('y/D')
+        plt.colorbar(me, ax=axes[0])
+        
+        # P90 error
+        pe = axes[1].contourf(self.target_x/self.D, self.target_y/self.D, 
+                             p90_error, levels=20, cmap='hot_r')
+        axes[1].set_title('90th Percentile Absolute Error')
+        axes[1].set_xlabel('x/D')
+        plt.colorbar(pe, ax=axes[1])
+        
+        plt.tight_layout()
+        direction = 'downstream' if self.is_downwind else 'upstream'
+        plt.savefig(f'{output_dir}/{direction}_error_statistics.png', dpi=150)
+        plt.close()
+    
+    def create_optimization_animation(self, filename):
+        """Create animation of optimization progress."""
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+        
+        def update_plot(frame):
+            ax1.clear()
+            ax2.clear()
+            
+            # Get best parameters up to current frame
+            best_so_far_params = {}
+            best_so_far_rmse = float('inf')
+            best_so_far_rmses = []
+            
+            for i in range(frame + 1):
+                if -self.optimizer.space.target[i] <= best_so_far_rmse:
+                    best_so_far_rmse = -self.optimizer.space.target[i]
+                    best_so_far_params = self.optimizer.res[i]['params']
+                best_so_far_rmses.append(best_so_far_rmse)
+            
+            # Plot convergence
+            ax1.plot(-np.array(self.optimizer.space.target[:frame+1]), 
+                    color='gray', alpha=0.5, label='All evaluations')
+            ax1.plot(np.array(best_so_far_rmses), color='black', 
+                    linewidth=2, label='Best so far')
+            ax1.set_title('Optimization Convergence')
+            ax1.set_xlabel('Iteration')
+            ax1.set_ylabel('RMSE')
+            ax1.grid(True)
+            ax1.legend()
+            
+            # Plot parameters
+            keys = list(best_so_far_params.keys())
+            best_vals = [best_so_far_params[key] for key in keys]
+            default_vals = [self.defaults[key] for key in keys]
+            
+            x = np.arange(len(keys))
+            width = 0.35
+            
+            ax2.bar(x - width/2, best_vals, width, label='Optimized')
+            ax2.bar(x + width/2, default_vals, width, label='Default', alpha=0.7)
+            ax2.set_xticks(x)
+            ax2.set_xticklabels(keys, rotation=45)
+            ax2.set_title(f'Best RMSE: {best_so_far_rmse:.4f}')
+            ax2.legend()
+            
+            plt.tight_layout()
+            return ax1, ax2
+        
+        ani = animation.FuncAnimation(fig, update_plot, 
+                                    frames=len(self.optimizer.space.target), 
+                                    repeat=False)
+        
+        writer = animation.FFMpegWriter(fps=15)
+        ani.save(filename, writer=writer)
+        plt.close()
+
+
+# Main execution
+if __name__ == "__main__":
+    # Configuration
+    DOWNWIND = True
+    MODEL = 2
+    
+    if MODEL not in {1, 2}:
+        raise ValueError("Model must be 1 or 2")
+    
+    # Create optimizer
+    optimizer = WakeModelOptimizer(MODEL, DOWNWIND)
+    
+    # Compute reference observations
+    print("Computing reference observations...")
+    optimizer.compute_observations()
+    
+    # Run optimization
+    print("Running optimization...")
+    best_params, best_rmse = optimizer.optimize(init_points=50, n_iter=200)
+    
+    print(f"\nBest RMSE: {best_rmse:.4f}")
+    print("Best parameters:")
+    for key, value in best_params.items():
+        print(f"  {key}: {value:.4f}")
+    
+    # Analyze results
+    print("\nAnalyzing results...")
+    rmse_values, mean_error, p90_error = optimizer.analyze_results()
+    
+    print(f"\nRMSE values per condition: {rmse_values}")
+    print(f"Overall RMSE: {np.mean(rmse_values):.4f}")
+    print(f"Mean absolute error: {np.abs(mean_error).mean():.4f}")
+    print(f"90th percentile error: {p90_error.mean():.4f}")
+    
+    # Create animation
+    print("\nCreating optimization animation...")
+    direction = 'downstream' if DOWNWIND else 'upstream'
+    optimizer.create_optimization_animation(
+        f'optimization_animation_model{MODEL}_{direction}.mp4'
+    )
+    
+    # Plot final parameter comparison
+    plt.figure(figsize=(10, 6))
+    keys = list(best_params.keys())
+    best_vals = [best_params[key] for key in keys]
+    default_vals = [optimizer.defaults[key] for key in keys]
+    
+    x = np.arange(len(keys))
+    width = 0.35
+    
+    plt.bar(x - width/2, best_vals, width, label='Optimized')
+    plt.bar(x + width/2, default_vals, width, label='Default', alpha=0.7)
+    plt.xticks(x, keys, rotation=45)
+    plt.title(f'Parameter Comparison - Best RMSE: {best_rmse:.4f}')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(f'parameter_comparison_model{MODEL}_{direction}.png', dpi=150)
+    plt.show()
+```
+
+Key improvements in this refactored version:
+
+1. **Modularity**: Created a `WakeModelOptimizer` class that encapsulates all functionality
+2. **Clear separation of concerns**: Methods for setup, model creation, optimization, and analysis
+3. **Maintained all logic**: Kept your MODEL and UPSTREAM/DOWNSTREAM logic intact
+4. **Better error handling**: Added try-except blocks in critical areas
+5. **Improved plotting**: 
+   - Added error statistics plots (mean and P90)
+   - Better labeling with physical units (x/D, y/D)
+   - Consistent color scales for easier comparison
+6. **Easier configuration**: All settings are now in the main execution block
+7. **Better documentation**: Added docstrings and comments
+
+The code now properly handles velocity deficits throughout (converting from `WS_eff` to deficits) and provides both average and percentile error analysis as you requested. The modular structure makes it much easier to modify individual components or add new features.

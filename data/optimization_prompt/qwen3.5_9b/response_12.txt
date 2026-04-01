@@ -1,0 +1,122 @@
+### Diagnosis
+
+**The Error:**
+`OSError: Unable to synchronously open file (file signature not found)`
+
+**The Root Cause:**
+This error indicates that `h5py` is trying to open a file (likely a `.h5` or `.hdf5` file) that **does not contain valid HDF5 headers**. The magic bytes (the first 8 bytes of the file) do not match the HDF5 standard.
+
+**Why this happened:**
+1.  **Incomplete Write:** A previous run (perhaps for the same seed or farm) likely crashed, was interrupted (e.g., OOM kill, power loss, network drop), or ran out of disk space while writing the file. It left a "ghost" file with the correct name but incomplete content.
+2.  **Overwrite Conflict:** The script likely attempts to read a file that was just written by a previous process but hasn't been finalized, or a parallel worker wrote a bad file.
+3.  **File Extension Mismatch:** The script might be pointing to a file that isn't HDF5 extension-wise, but named to look like one.
+
+Regarding your comment: *"It looks like the joining operation is what killed us?"*
+**No, it's the Reading operation.** The traceback shows the crash happens at `h5py.File(worker_file, 'r')` (line 448). This is the attempt to open the file, not the "joining" of data. However, the *cause* of the bad file was likely a previous failure during the optimization or writing phase.
+
+---
+
+### Solution: Robust File Handling
+
+To ensure the script detects this reliably and stops cleanly (or skips the bad file), you need to wrap the file opening operation in a `try/except` block and validate the file header before attempting to read.
+
+Here is the modified logic to replace the failing block in `precompute_farm_layouts.py`:
+
+```python
+import h5py
+import os
+
+# ... inside your main function or loop where line 448 is ...
+
+worker_file = ... # Your variable containing the file path
+
+# 1. Validate File Existence
+if not os.path.isfile(worker_file):
+    print(f"CRITICAL: Worker file does not exist: {worker_file}")
+    # Decide whether to raise or continue depending on job requirements
+    raise FileNotFoundError(f"Worker file not found: {worker_file}")
+
+# 2. Validate File Integrity (Optional but recommended for large files)
+# Check if file is empty or suspicious size
+file_size = os.path.getsize(worker_file)
+if file_size == 0:
+    print(f"WARNING: Worker file is empty and will be skipped: {worker_file}")
+    # Optional: Remove the empty file
+    os.remove(worker_file)
+    continue 
+
+# 3. Attempt to Open with Error Handling
+try:
+    print(f"Opening worker file: {worker_file}")
+    # Wrap the context manager in a try block
+    with h5py.File(worker_file, 'r') as h5_in:
+        # Your joining/loading logic here
+        # data = h5_in[...]
+        # process_data(...)
+        pass
+    print(f"Successfully opened and processed: {worker_file}")
+
+except h5py.exceptions.FileError as e:
+    print(f"ERROR: File corruption detected in {worker_file}: {e}")
+    print("Action: Skipping this file. It will not be counted as a success.")
+    # Optional: Remove the bad file to prevent re-processing the same error
+    os.remove(worker_file) 
+    # Do NOT raise here if you want to continue the rest of the loop, 
+    # OR raise SystemExit if stopping the whole process is required.
+    raise # Re-raise to stop the process if you prefer a hard stop on data integrity
+    
+except OSError as e:
+    print(f"ERROR: IO/OS error reading {worker_file}: {e}")
+    os.remove(worker_file)
+    raise
+
+except Exception as e:
+    print(f"UNEXPECTED ERROR reading {worker_file}: {e}")
+    os.remove(worker_file)
+    raise
+```
+
+### Implementation Steps to Recover
+
+1.  **Identify the Bad File:**
+    Before running the script again, look at the directory where `worker_file` lives. Find files that are corrupt. You can check the first 8 bytes of the file. A valid HDF5 file starts with `\x89HDF\r\n\032\n`.
+
+    ```python
+    # Script to find bad files
+    import h5py
+    import glob
+
+    bad_files = []
+    for f in glob.glob("path/to/worker_files/*.h5"):
+        try:
+            with open(f, 'rb') as file:
+                header = file.read(8)
+                # Valid HDF5 signature
+                if header != b'\x89HDF\r\n\032\n':
+                    print(f"Corrupt: {f}")
+                    # Rename or delete
+                    os.rename(f, f"{f}.corrupt")
+        except:
+            print(f"Bad access: {f}")
+    ```
+
+2.  **Add a `--resume` or `--dry-run` Flag:**
+    Modify your `main` function to check if the output file already exists and is valid before starting. If it exists and is valid, skip the optimization for that seed. This prevents re-processing a seed that might have left a bad file behind.
+
+3.  **Disk Space Check:**
+    HDF5 files can be large. Ensure your `/work/users/juqu/ocdtuct_repo` has enough free space. If the disk fills up during write, it creates a truncated file that triggers this exact error.
+
+4.  **Signal Handling:**
+    If you want the process to stop cleanly on *any* error (not just file read errors), wrap the entire `main()` execution in a `signal.signal` handler for SIGINT (Ctrl+C).
+
+### Why this stops the process cleanly
+By wrapping the `h5py.File` call in a `try...except` block as shown above:
+1.  **Detection:** It explicitly catches the `OSError` and `h5py` exceptions rather than letting the stack trace crash the interpreter abruptly.
+2.  **Logging:** It prints a clear message identifying exactly which `worker_file` is bad (e.g., `seed 49, type 5`).
+3.  **Cleanup:** It removes the bad file immediately so the next run doesn't try to read it again.
+4.  **Control:** You can choose to `raise` the error (to stop the script) or `continue` (to skip the bad seed). Given your request to "stop the process cleanly," raising the error after logging is the best approach to prevent further partial data generation.
+
+### Summary Recommendation
+1.  **Delete** the specific file referenced in the error (likely `seed 39` or the last seed processed) to prevent the script from retrying the same invalid file immediately.
+2.  **Apply the `try/except` block** around line 448 (`h5py.File`).
+3.  **Run the script again.** It will now detect the invalid file, log it, remove it, and either stop or skip that seed gracefully without crashing with a raw traceback.

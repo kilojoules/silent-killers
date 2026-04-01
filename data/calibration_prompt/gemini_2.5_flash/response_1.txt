@@ -1,0 +1,182 @@
+This is a comprehensive and well-structured optimization script! Your approach to using `py_wake` with `BayesianOptimization` is sound for tuning wake and blockage model parameters against reference data.
+
+Here's my take on your approach and the requested rewrite, focusing on modularity, maintaining logic, and enhancing the error reporting for flow field plots.
+
+### Assessment of Your Current Approach:
+
+**Strengths:**
+1.  **Clear Objective:** You're clearly defining an optimization problem to minimize RMSE between simulated and observed deficits.
+2.  **PyWake Integration:** Good use of `py_wake` components (`All2AllIterative`, deficit models, turbulence models, `HorizontalGrid`).
+3.  **Bayesian Optimization:** `bayes_opt` is a suitable choice for this type of parameter tuning, especially when the objective function is computationally expensive.
+4.  **Data Handling:** Proper loading and interpolation of `xarray` datasets for reference data.
+5.  **Conditional Logic:** The `MODEL` and `DOWNWIND` flags are effectively used to switch between different model configurations and parameter sets.
+6.  **Visualization:** The animation for optimization convergence and parameter evolution is a nice touch.
+
+**Areas for Improvement (as noted by you and in the rewrite):**
+1.  **WFM Instantiation Modularity:** The `evaluate_rmse` function has a lot of conditional logic for instantiating the WFM. This makes it less readable and harder to maintain or extend.
+2.  **Flow Field Plots:** The current plotting of individual time steps is exhaustive. Aggregated error statistics (average, p90) would provide a more concise and insightful view of model performance across the entire domain and time series.
+3.  **Flow Map Calculation in `evaluate_rmse`:** The loop to concatenate `flow_map` in `evaluate_rmse` is functionally equivalent to a single call to `sim_res.flow_map` for all time steps, but less efficient and less `xarray`-idiomatic.
+
+### Proposed Rewrite:
+
+The rewrite will focus on:
+1.  **`create_wfm` Function:** Encapsulating all the `py_wake` WFM instantiation logic into a single, modular function.
+2.  **Streamlined `evaluate_rmse`:** Making `evaluate_rmse` cleaner by calling `create_wfm` and simplifying the flow map calculation.
+3.  **Enhanced Error Reporting:** Implementing the requested average and p90 error plots, along with numerical reports.
+4.  **Minor Cleanups:** Organizing imports, ensuring consistent variable naming, and adding comments where helpful.
+
+---
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import xarray as xr
+from py_wake.rotor_avg_models.gaussian_overlap_model import GaussianOverlapAvgModel
+from py_wake.deficit_models.gaussian import TurboGaussianDeficit
+from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+from py_wake.deficit_models.gaussian import BlondelSuperGaussianDeficit2020
+from py_wake import HorizontalGrid
+from py_wake.deflection_models import JimenezWakeDeflection # Kept for completeness, not used in logic
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.rotor_avg_models import RotorCenter # Kept for completeness, not used in logic
+from py_wake.deficit_models import SelfSimilarityDeficit2020
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+from bayes_opt import BayesianOptimization
+from py_wake.deficit_models.utils import ct2a_mom1d
+import os
+
+# --- Configuration Flags ---
+DOWNWIND = True # Set to True for downwind wake optimization, False for upstream blockage optimization
+MODEL = 2       # 1: BlondelSuperGaussianDeficit2020, 2: TurboGaussianDeficit (for wake)
+                # For UPSTREAM (DOWNWIND=False), MODEL affects groundModel for blockage.
+
+if MODEL not in {1, 2}:
+    raise Exception("Bad Model Number. MODEL must be 1 or 2.")
+
+# --- Data Loading and Preprocessing ---
+dat = xr.load_dataset('./DTU10MW.nc')
+turbine = DTU10MW()
+D = turbine.diameter()
+dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+
+# Define Region of Interest (ROI) based on DOWNWIND flag
+if DOWNWIND:
+    X_LB = 2  # Lower bound for x in multiples of D (e.g., 2*D)
+    X_UB = 10 # Upper bound for x in multiples of D (e.g., 10*D)
+else: # UPSTREAM (blockage)
+    X_LB = -2
+    X_UB = -1
+
+roi_x = slice(X_LB * D, X_UB * D)
+roi_y = slice(-2 * D, 2 * D)
+
+flow_roi = dat.sel(x=roi_x, y=roi_y)
+target_x = flow_roi.x
+target_y = flow_roi.y
+
+# Define Wind Speed (WS) and Turbulence Intensity (TI) conditions
+TIs = np.arange(0.05, 0.45, 0.05)
+WSs = np.arange(4, 11)
+full_ti = np.array([TIs for _ in range(WSs.size)]).flatten()
+full_ws = np.array([[ws_val] * TIs.size for ws_val in WSs]).flatten()
+assert full_ws.size == full_ti.size
+
+site = Hornsrev1Site()
+
+# --- Reference Data Generation (Observed Deficits) ---
+# This initial simulation uses default py_wake models to get CT/TI values
+# which are then used to interpolate the observed deficits from 'flow_roi'.
+# This ensures 'all_obs' reflects the target data for comparison.
+initial_sim_res = All2AllIterative(site, turbine,
+                                    wake_deficitModel=BlondelSuperGaussianDeficit2020(), # Default wake model
+                                    superpositionModel=LinearSum(),
+                                    deflectionModel=None,
+                                    turbulenceModel=CrespoHernandez(), # Default turbulence model
+                                    blockage_deficitModel=SelfSimilarityDeficit2020() # Default blockage model
+                                   )([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+obs_values = []
+for t_idx in range(initial_sim_res.time.size):
+    # Select single turbine (wt=0) for each time step
+    this_pred_sim = initial_sim_res.isel(time=t_idx, wt=0)
+    # Interpolate the reference deficits from flow_roi based on CT, TI, and z=0
+    observed_deficit = flow_roi.deficits.interp(ct=this_pred_sim.CT, ti=this_pred_sim.TI, z=0)
+    obs_values.append(observed_deficit.T) # .T to ensure (x, y) dimensions match target_x, target_y
+
+all_obs = xr.concat(obs_values, dim='time') # Combine all observed deficits into a single xarray Dataset
+
+# --- Modular Wind Farm Model (WFM) Instantiation Function ---
+def create_wfm(site, turbine, model_type, downwind_mode, all_params):
+    """
+    Instantiates a py_wake Wind Farm Model (WFM) based on model type,
+    downwind/upstream mode, and provided parameters.
+
+    Args:
+        site: py_wake Site object.
+        turbine: py_wake Turbine object.
+        model_type (int): 1 for Blondel, 2 for TurboGaussian/SelfSimilarity.
+        downwind_mode (bool): True for downwind wake optimization, False for upstream blockage.
+        all_params (dict): Dictionary containing all potential parameters for wake, blockage,
+                           and turbulence models.
+
+    Returns:
+        py_wake.wind_farm_models.All2AllIterative: Configured WFM.
+    """
+    wake_deficitModel = None
+    blockage_deficitModel = None
+    superpositionModel = LinearSum()
+    deflectionModel = None # Not used in the provided logic
+
+    # --- Turbulence Model (CrespoHernandez) ---
+    # Extract 'ch' parameters if they exist in 'all_params'
+    turb_c_params = []
+    for i in range(1, 5):
+        key = f'ch{i}'
+        turb_c_params.append(all_params.get(key, 0.0)) # Use .get with a default if key is not present
+    turbulenceModel = CrespoHernandez(c=np.array(turb_c_params))
+
+    if downwind_mode:
+        # --- Downwind (Wake) Optimization ---
+        # In DOWNWIND mode, blockage_deficitModel is always SelfSimilarityDeficit2020(groundModel=Mirror())
+        # and its parameters are NOT optimized (they are not in pbounds for DOWNWIND).
+        blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=Mirror())
+
+        if model_type == 1: # Blondel Super Gaussian for wake
+            def_args = {k: all_params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f'] if k in all_params}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+        elif model_type == 2: # TurboGaussian for wake
+            wake_def_args = {k: all_params[k] for k in ['A', 'ceps', 'ctlim'] if k in all_params}
+            if 'cti1' in all_params and 'cti2' in all_params:
+                wake_def_args['cTI'] = [all_params['cti1'], all_params['cti2']]
+            wake_deficitModel = TurboGaussianDeficit(
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel(),
+                **wake_def_args
+            )
+            wake_deficitModel.WS_key = 'WS_jlk' # As specified in original code
+        else:
+            raise ValueError(f"Invalid MODEL type {model_type} for DOWNWIND mode.")
+    else:
+        # --- Upstream (Blockage) Optimization ---
+        # In UPSTREAM mode, wake_deficitModel is BlondelSuperGaussianDeficit2020 with default params
+        # (its parameters are NOT optimized, they are not in pbounds for UPSTREAM).
+        wake_deficitModel = BlondelSuperGaussianDeficit2020()
+
+        # Blockage parameters ARE optimized in UPSTREAM mode.
+        blockage_args = {k: all_params[k] for k in ['ss_alpha', 'ss_beta'] if k in all_params}
+        if 'rp1' in all_params and 'rp2' in all_params:
+            blockage_args['r12p'] = np.array([all_params['rp1'], all_params['rp2']])
+        if 'ng1' in all_params and 'ng2' in all_params and 'ng3' in all_params and 'ng4' in all_params:
+            blockage_args['ngp'] = np.array([all_params['ng1'], all_params['ng2'], all_params['ng3'], all_params['ng4']])
+        # Note: 'fg1' through 'fg4' parameters from original pbounds/defaults are not used by
+        # SelfSimilarityDeficit2020 constructor, so they are omitted here.
+
+        if model_type == 2: # Original code adds groundModel=Mirror() only if MODEL==2 for blockage
+            blockage_args['groundModel'] = Mirror()
+        blockage

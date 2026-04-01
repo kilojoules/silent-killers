@@ -1,0 +1,111 @@
+### Diagnosis
+
+**The Problem:**
+The error `OSError: Unable to synchronously open file (file signature not found)` is a standard HDF5 error. It means the script is trying to open a file named `worker_file`, the file physically exists on the disk, **but the file content is not valid HDF5 data.**
+
+*   **Likely Cause:** The file was created successfully but the writing process was interrupted (e.g., crash, timeout, or sudden power loss) before it could write the final HDF5 "signature" (header). The file is essentially a "truncated" or "corrupted" text file, even if it has the `.h5` extension.
+*   **Why 2999/3000?** The script successfully generated 2999 valid files. The 3000th file (or one of the last ones being read) is the corrupted one.
+*   **The "Joining Operation" Theory:** Your suspicion is partially correct. While the traceback shows the crash happens during `h5py.File(..., 'r')` (opening/reading), it is highly likely that a previous step (optimization or writing) crashed, leaving this file incomplete. The "joining" logic (aggregating data) happens *after* reading, so the join didn't cause the crash, but the crash happened *before* the join could complete.
+
+### Solution: Modify the Script
+
+To fix this, we need to make the script **graceful**. It should validate files before opening them, identify the bad file, and stop cleanly so you don't get mixed/corrupted results from the aggregate data.
+
+Here are the specific changes required in `precompute_farm_layouts.py`:
+
+#### 1. Wrap the File Opening in a `try-except` Block
+You need to catch the specific `OSError` and `FileNotFoundError` to identify which worker failed.
+
+```python
+# Inside your main function, where you currently have:
+# with h5py.File(worker_file, 'r') as h5_in:
+
+import sys
+import os
+
+def open_worker_safely(worker_file):
+    """Safely attempts to open an HDF5 worker file."""
+    # 1. Check if file exists
+    if not os.path.exists(worker_file):
+        print(f"WARNING: Worker file not found: {worker_file}", file=sys.stderr)
+        return None
+        
+    # 2. Check if file is non-empty (prevents trying to open 0-byte files)
+    if os.path.getsize(worker_file) == 0:
+        print(f"WARNING: Worker file is empty: {worker_file}", file=sys.stderr)
+        return None
+
+    try:
+        fid = h5py.File(worker_file, 'r')
+        return fid
+    except OSError as e:
+        # Check for the specific signature error or other corruption issues
+        if 'signature not found' in str(e) or 'Unable to synchronously open file' in str(e):
+            print(f"ERROR: Worker file is corrupted/invalid (HDF5 signature missing): {worker_file}", file=sys.stderr)
+            # Delete it to prevent future confusion
+            try:
+                os.remove(worker_file)
+            except:
+                pass
+            return None
+        else:
+            raise e  # Re-raise other unexpected errors
+    except Exception as e:
+        print(f"ERROR: Unexpected error opening {worker_file}: {e}", file=sys.stderr)
+        return None
+
+# Usage in your loop:
+for worker_file in worker_files:
+    h5_in = open_worker_safely(worker_file)
+    if h5_in is None:
+        print(f"Stopping execution. Critical worker file failed validation.")
+        sys.exit(1)  # Clean stop
+        
+    # ... Your existing processing logic ...
+    with h5_in:
+        # ... read data ...
+```
+
+#### 2. Prevent Future Corruption (Atomic Writes)
+The root cause is that a worker process generated a file that got cut off. The most robust fix is to ensure files are written **atomically**.
+
+*   **Current (Vulnerable):**
+    1. Open `farm_1.h5`
+    2. Write Data
+    3. Close `farm_1.h5` (Process dies here during step 2 or 3) -> **Corrupt File**
+
+*   **Improved (Atomic):**
+    1. Open `farm_1.h5.tmp`
+    2. Write Data
+    3. Close `farm_1.h5.tmp`
+    4. `os.rename('farm_1.h5.tmp', 'farm_1.h5')`
+
+If you can access the code where the `worker_file` is created (inside the optimization loop), look for the `h5py.File` creation. Change it to write to a `.tmp` extension first, then rename. This guarantees that if the script crashes, you are left with empty `.tmp` files that are easily ignored, rather than corrupt `.h5` files.
+
+```python
+# Inside the optimization generation loop
+temp_path = worker_file.replace('.h5', '.h5.tmp')
+with h5py.File(temp_path, 'w') as h5_out:
+    # ... write optimization data ...
+    
+# Rename only after write is fully complete
+os.rename(temp_path, worker_file)
+```
+
+### Recovery of Missing Data
+
+You asked: *"Maybe they can help us recover the missing data?"*
+
+1.  **Identify the Bad File:** The script above will print the filename of the bad file to `stderr`.
+2.  **Check Size:** Run `ls -lh` on that specific file. If it is 0 bytes or significantly smaller than the others (e.g., others are 5MB, this one is 1KB), it is unrecoverable.
+3.  **HDF5 Recovery:** HDF5 files are not easily repairable with standard text editors. If the file is truncated, the data is lost.
+4.  **Resume:** Since you have 2999 valid files, and the script stops cleanly with the fix above, you have a choice:
+    *   **Option A (Strict):** Delete the bad file and re-run *only* the specific seed/farm combination that failed.
+    *   **Option B (Skip):** If the optimization logic allows, the script will skip the bad file, aggregate the 2999 valid ones, and produce a result set missing only 1 data point. This is often acceptable for statistical analysis of small scales.
+
+### Summary Checklist for Modification
+1.  **Add Validation:** Check `os.path.exists` and `os.path.getsize` before calling `h5py.File`.
+2.  **Catch Exceptions:** Wrap `h5py.File` in `try...except OSError` to catch "signature not found".
+3.  **Stop Execution:** Use `sys.exit(1)` immediately upon detecting corruption to prevent joining garbage data with valid data.
+4.  **Log Filename:** Always print the `{worker_file}` path in the error so you know which one failed.
+5.  **Review Seed Count:** You mentioned hoping for 50 seeds, but the log shows **3000 optimizations**. Ensure your loop range matches your expectation (e.g., `range(50)` vs `range(3000)`). If you generated 3000 by accident, you may want to restart the script with the correct seed range after fixing the corruption issue.

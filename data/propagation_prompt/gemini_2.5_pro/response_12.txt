@@ -1,0 +1,229 @@
+Of course. Based on the PyWake and SALib documentation, here is a complete Python script that performs a Sobol sensitivity analysis to propagate inflow uncertainties through a PyWake wind farm model.
+
+The script will:
+1.  **Define a Wind Farm**: Sets up a simple 3-turbine wind farm using the IEA 3.4 MW reference turbine.
+2.  **Define Uncertain Inflow Parameters**: Specifies "realistic" uncertainties for Wind Speed (WS), Wind Direction (WD), Turbulence Intensity (TI), and Wind Shear (alpha) using normal distributions.
+3.  **Use `SALib` for Sobol Analysis**:
+    *   Generates a set of input parameter samples using the Saltelli sampler, which is required for Sobol analysis.
+    *   Defines the analysis "problem" for `SALib`.
+4.  **Propagate Uncertainty**: Runs a PyWake simulation for each parameter sample, calculating the effective wind speed (`WS_eff`) on a horizontal grid.
+5.  **Calculate Sensitivity Indices**: Performs the Sobol analysis on a pixel-by-pixel basis across the flow field to determine the sensitivity of `WS_eff` at each point to the input parameters. It calculates the Total-Order index (`ST`), which measures the total contribution of a parameter to the output variance, including all its interactions.
+6.  **Visualize and Save Results**: Generates and saves a series of images showing the 2D map of the `ST` for each input parameter. The process is wrapped in a function to easily repeat it for different "times" (i.e., different mean inflow conditions).
+
+### Prerequisites
+
+You need to install the required libraries.
+
+```bash
+pip install pywake SALib matplotlib numpy tqdm
+```
+
+---
+
+### The Python Script
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm import tqdm  # For a nice progress bar
+
+# PyWake imports
+from pywake.examples.data.iea34_130rwt import IEA34_130RWT
+from pywake.site import UniformSite
+from pywake.wind_farm_models import PropagateDownwind
+from pywake.wake_models.gaussian import BastankhahGaussian
+from pywake.superposition_models import LinearSum
+from pywake.deflection_models import JimenezWakeDeflection
+
+# SALib imports for sensitivity analysis
+from SALib.sample import saltelli
+from SALib.analyze import sobol
+
+def run_sobol_sensitivity_analysis(base_ws=10.0, base_wd=270.0, N_samples=256, output_folder='sobol_results'):
+    """
+    Performs a full Sobol sensitivity analysis for a PyWake wind farm model.
+
+    This function propagates uncertainties in inflow conditions (WS, WD, TI, Shear)
+    through the model and calculates the Sobol Total-Order sensitivity index (ST)
+    for the effective wind speed (WS_eff) across a horizontal flow field.
+
+    Parameters
+    ----------
+    base_ws : float, optional
+        The mean wind speed for the analysis, by default 10.0 m/s.
+    base_wd : float, optional
+        The mean wind direction for the analysis, by default 270.0 degrees.
+    N_samples : int, optional
+        The number of samples for the Saltelli sampler. The total number of
+        simulations will be N * (2D + 2), where D is the number of parameters.
+        Higher N gives more accurate results but is slower. By default 256.
+    output_folder : str, optional
+        Folder to save the output images, by default 'sobol_results'.
+    """
+    print(f"\n--- Running Sobol Analysis for WS={base_ws} m/s, WD={base_wd} deg ---")
+    print(f"Using N={N_samples} samples, which requires {N_samples * (2*4 + 2)} model evaluations.")
+
+    # 1. SETUP THE WIND FARM MODEL
+    # ---------------------------
+    site = UniformSite()
+    turbines = IEA34_130RWT()
+    
+    # Define a simple 3-turbine layout
+    D = turbines.diameter()
+    x_coords = [0, 6*D, 12*D]
+    y_coords = [0, 0, 0]
+    
+    wfm = PropagateDownwind(
+        site,
+        turbines,
+        wake_model=BastankhahGaussian(use_effective_ws=True),
+        superposition_model=LinearSum(),
+        deflection_model=JimenezWakeDeflection()
+    )
+
+    # 2. DEFINE THE UNCERTAIN PARAMETERS (THE 'PROBLEM')
+    # --------------------------------------------------
+    # We define our "realistic measurement uncertainties" as normal distributions.
+    # For SALib, when using 'dists'='norm', the 'bounds' are [mean, std_dev].
+    problem = {
+        'num_vars': 4,
+        'names': ['Wind Speed (m/s)', 'Wind Direction (deg)', 'Turbulence Intensity', 'Shear (alpha)'],
+        'bounds': [
+            [base_ws, 0.5],      # WS: mean=base_ws, std=0.5 m/s
+            [base_wd, 3.0],      # WD: mean=base_wd, std=3.0 degrees
+            [0.10, 0.02],        # TI: mean=10%, std=2%
+            [0.14, 0.02]         # Shear: mean=0.14, std=0.02
+        ],
+        'dists': ['norm', 'norm', 'norm', 'norm'] # Specify normal distribution for all
+    }
+
+    # 3. GENERATE SAMPLES USING SALib
+    # -------------------------------
+    param_values = saltelli.sample(problem, N_samples, calc_second_order=False)
+
+    # 4. RUN PYWAKE FOR EACH SAMPLE
+    # -----------------------------
+    # Define a grid to evaluate the flow field on
+    grid = wfm.grid(x=np.linspace(-2*D, 20*D, 150), y=np.linspace(-3*D, 3*D, 100), h=turbines.hub_height())
+    
+    # Store the WS_eff results for each simulation run
+    # Shape: (num_simulations, num_y_points, num_x_points)
+    num_simulations = param_values.shape[0]
+    ws_eff_results = np.zeros((num_simulations, grid.y.shape[0], grid.x.shape[0]))
+
+    print("Running PyWake simulations for each parameter sample...")
+    for i, params in enumerate(tqdm(param_values)):
+        ws, wd, ti, alpha = params
+        
+        # Ensure TI is not negative (can happen with wide normal distributions)
+        ti = max(0.01, ti) 
+        
+        sim_res = wfm(
+            x=x_coords, y=y_coords,
+            WS=ws,
+            WD=wd,
+            TI=ti,
+            shear={'alpha': alpha, 'h_ref': turbines.hub_height()}
+        )
+        
+        flow_map = sim_res.flow_map(grid=grid)
+        ws_eff_results[i] = flow_map.WS_eff.values
+
+    # 5. PERFORM SOBOL ANALYSIS FOR EACH PIXEL
+    # ----------------------------------------
+    print("Performing Sobol analysis on a pixel-by-pixel basis...")
+    
+    # Create arrays to store the sensitivity indices for each parameter
+    ST_maps = {name: np.zeros_like(ws_eff_results[0]) for name in problem['names']}
+    
+    # Loop over every point in the grid
+    for r in tqdm(range(ws_eff_results.shape[1])): # y-dimension
+        for c in range(ws_eff_results.shape[2]): # x-dimension
+            # Extract the 1D array of WS_eff values for this specific pixel
+            Y = ws_eff_results[:, r, c]
+            
+            # Perform the Sobol analysis for this pixel's results
+            # We use a try-except block because if the variance of Y is zero,
+            # SALib will raise an error. This can happen far upstream.
+            try:
+                Si = sobol.analyze(problem, Y, calc_second_order=False, print_to_console=False)
+                total_indices = Si['ST']
+                for i, name in enumerate(problem['names']):
+                    ST_maps[name][r, c] = total_indices[i]
+            except (ValueError, ZeroDivisionError):
+                # If variance is zero, sensitivity is zero
+                for name in problem['names']:
+                    ST_maps[name][r, c] = 0.0
+
+    # 6. VISUALIZE AND SAVE THE RESULTS
+    # ---------------------------------
+    print("Generating and saving sensitivity plots...")
+    import os
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+
+    for i, name in enumerate(problem['names']):
+        plt.figure(figsize=(14, 6))
+        
+        # Plot the 2D sensitivity map
+        cf = plt.pcolormesh(grid.x, grid.y, ST_maps[name], cmap='viridis', shading='auto', vmin=0, vmax=1)
+        cbar = plt.colorbar(cf)
+        cbar.set_label(f'Total-Order Sobol Index ($S_T$) of WS_eff\nfor {name}')
+        
+        # Overlay turbine positions
+        wfm.plot_layout(ax=plt.gca(), plot_rotors=True)
+        
+        plt.xlabel('x [m]')
+        plt.ylabel('y [m]')
+        plt.title(f'WS_eff Sensitivity to {name} Uncertainty\n(Base Case: WS={base_ws} m/s, WD={base_wd} deg)')
+        plt.axis('equal')
+        plt.tight_layout()
+        
+        # Sanitize filename
+        filename = f'ST_{name.replace(" ", "_").replace("/", "s")}_ws{base_ws}_wd{base_wd}.png'
+        save_path = os.path.join(output_folder, filename)
+        plt.savefig(save_path, dpi=200)
+        print(f"Saved plot: {save_path}")
+        plt.close()
+
+
+if __name__ == '__main__':
+    # --- Main execution ---
+    # This script will now generate two sets of sensitivity maps,
+    # representing the flow field at two different "times" or mean conditions.
+
+    # Condition 1: A standard case with direct wake interaction
+    run_sobol_sensitivity_analysis(
+        base_ws=10.0, 
+        base_wd=270.0, 
+        N_samples=128  # Use a smaller N for quicker testing, increase for accuracy
+    )
+
+    # Condition 2: A slightly different case with lower wind speed and partial waking
+    run_sobol_sensitivity_analysis(
+        base_ws=8.0, 
+        base_wd=265.0, 
+        N_samples=128
+    )
+
+    print("\nAnalysis complete. Check the 'sobol_results' folder for output images.")
+
+```
+
+### How to Run the Script
+
+1.  Save the code above as a Python file (e.g., `run_pywake_sobol.py`).
+2.  Open your terminal or command prompt.
+3.  Navigate to the directory where you saved the file.
+4.  Run the script with the command: `python run_pywake_sobol.py`
+
+### Explanation of the Output
+
+The script will create a folder named `sobol_results`. Inside, you will find a set of `.png` images for each condition you run. For the example above, you'll get 8 images (4 for the first condition, 4 for the second).
+
+*   **What the plots show**: Each image is a 2D map of the Total-Order Sobol Index ($S_T$). The value at each (x, y) point tells you what fraction of the variance (uncertainty) in `WS_eff` at that specific point is caused by the uncertainty in a given input parameter.
+*   **How to interpret the results**:
+    *   A high $S_T$ (e.g., close to 1.0, shown in yellow) for **Wind Speed** in the free-stream means that the uncertainty in the effective wind speed there is almost entirely driven by the uncertainty of the incoming wind speed itself.
+    *   Inside the wakes, you will likely see the sensitivity to **Turbulence Intensity** and **Wind Direction** increase significantly. This is because these parameters strongly govern the wake deficit, expansion, and meandering. A high $S_T$ for TI in the wake means that knowing the exact TI is critical for accurately predicting the wind speed at that point.
+    *   The sensitivity to **Wind Direction** will be highest on the edges of the wake, where small changes in direction can cause a point to move in or out of the main deficit region.
+    *   By comparing the plots from the two different runs (e.g., `ws10_wd270` vs. `ws8_wd265`), you can see how the sensitivity of the flow field changes under different operating conditions.

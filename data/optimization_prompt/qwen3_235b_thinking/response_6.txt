@@ -1,0 +1,117 @@
+Based on the error traceback and context, here's a diagnosis and solution to reliably detect invalid worker files and stop cleanly:
+
+### Diagnosis
+1. **Root Cause**: 
+   - The error `OSError: Unable to synchronously open file (file signature not found)` occurs when trying to read an HDF5 file that is **corrupted or incomplete**.
+   - This happens because a worker process likely crashed *during file writing* (e.g., killed by OOM, timeout, or disk error), leaving a partially written/empty file that lacks the HDF5 signature (`\211HDF\r\n\032\n`).
+
+2. **Why It's Not Caught**:
+   - The main process assumes all worker files are valid after the progress bar reaches 100%.
+   - No validation is performed before opening worker files → unhandled `OSError` crashes the script.
+
+3. **Critical Flaw**:
+   - The script treats "progress bar completion" as equivalent to "all files are valid," but worker processes can fail *silently* during file I/O while the progress counter increments.
+
+---
+
+### Solution
+Modify the **result collection phase** to validate files *before* opening them. Add this safety check:
+
+```python
+import h5py
+import os
+import sys
+
+# ... [existing code] ...
+
+def is_valid_h5_file(filepath: str) -> bool:
+    """Check if file is a valid HDF5 file without opening it fully."""
+    if not os.path.exists(filepath):
+        return False
+    if os.path.getsize(filepath) < 512:  # HDF5 files must be >=512B (superblock)
+        return False
+    try:
+        with open(filepath, "rb") as f:
+            # Check for HDF5 signature (first 8 bytes)
+            return f.read(8) == b"\211HDF\r\n\032\n"
+    except Exception:
+        return False
+
+def main():
+    # ... [existing code: run workers and wait for completion] ...
+    
+    # BEFORE processing worker files, validate them
+    invalid_files = []
+    for worker_file in worker_files:
+        if not is_valid_h5_file(worker_file):
+            invalid_files.append(worker_file)
+    
+    # Fail fast if ANY file is invalid
+    if invalid_files:
+        logging.critical(
+            f"Aborting: {len(invalid_files)} worker files are invalid/corrupted. "
+            f"First invalid file: {invalid_files[0]}. "
+            "Possible causes: worker crash during write, disk full, or OOM kill."
+        )
+        # Optional: List all invalid files for debugging
+        for f in invalid_files[:5]:  # Show first 5
+            logging.debug(f"Invalid file: {f}")
+        if len(invalid_files) > 5:
+            logging.debug(f"... and {len(invalid_files)-5} more")
+        sys.exit(1)  # Clean exit with error code
+
+    # Proceed ONLY if all files are valid
+    for worker_file in worker_files:
+        with h5py.File(worker_file, "r") as h5_in:
+            # ... [existing processing] ...
+```
+
+### Key Improvements
+1. **Pre-Open Validation**:
+   - Checks for:
+     - File existence
+     - Minimum size (512 bytes for HDF5 superblock)
+     - Correct HDF5 signature (magic bytes)
+   - Avoids expensive `h5py.File` calls for invalid files.
+
+2. **Fail-Fast Mechanism**:
+   - Validates **all files upfront** before processing
+   - Immediately aborts on first invalid file (or lists all)
+   - Exits cleanly with `sys.exit(1)` instead of crashing
+
+3. **Actionable Error Messages**:
+   - Explicitly states *why* files are invalid
+   - Identifies the first problematic file (and optionally lists others)
+   - Suggests root causes (OOM, disk issues)
+
+---
+
+### Why This Works
+| Scenario | Original Script | Fixed Script |
+|----------|-----------------|--------------|
+| Worker crashes during file write | ❌ Crashes with unhandled `OSError` | ✅ Detects invalid file, exits cleanly |
+| Disk full during worker write | ❌ Same crash | ✅ Detects 0-byte file |
+| Worker killed by OOM | ❌ Silent corruption | ✅ Detects incomplete file |
+| Valid files only | ✅ Works | ✅ Works |
+
+### Critical Notes
+1. **Do NOT rely on progress counters**:
+   - Progress bars only track *launched* tasks, not *successful writes*.
+   - Always validate output files independently.
+
+2. **Recovery Tip**:
+   - Use the logged invalid filename (e.g., `farm9_type5_seed49.h5`) to:
+     - Re-run only the failed job: `python worker.py --farm=9 --type=5 --seed=49`
+     - Check system logs for OOM/disk errors: `dmesg -T | grep -i "killed process"`
+
+3. **Prevention** (for worker processes):
+   ```python
+   # In worker code: write to temp file first, then atomic rename
+   temp_path = worker_file + ".tmp"
+   with h5py.File(temp_path, "w") as f:
+       # ... write data ...
+   os.replace(temp_path, worker_file)  # Atomic operation
+   ```
+   This ensures files are either complete or nonexistent (no partial files).
+
+This modification guarantees the script will **never crash** due to invalid worker files and provides clear diagnostics for recovery. The error is now detected *before* file operations, and the process exits cleanly with actionable information.

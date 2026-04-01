@@ -1,0 +1,221 @@
+Looking at this error, it appears that one of the worker files is corrupted or incomplete (likely from a worker that was still writing when the process was interrupted). The error "file signature not found" indicates the HDF5 file is invalid.
+
+Here's how to modify the script to handle this more robustly:
+
+## 1. Add validation before joining files:
+
+```python
+def validate_hdf5_file(filepath):
+    """Check if an HDF5 file is valid and can be opened."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            if 'results' in f:
+                return True
+    except Exception as e:
+        logging.error(f"Invalid HDF5 file {filepath}: {e}")
+        return False
+    return False
+
+def collect_results(worker_files, output_file):
+    """Collect results from worker files into a single output file."""
+    all_results = []
+    valid_files = []
+    
+    # First, validate all worker files
+    for worker_file in worker_files:
+        if os.path.exists(worker_file):
+            if validate_hdf5_file(worker_file):
+                valid_files.append(worker_file)
+            else:
+                logging.warning(f"Skipping invalid file: {worker_file}")
+        else:
+            logging.warning(f"Worker file not found: {worker_file}")
+    
+    if not valid_files:
+        raise RuntimeError("No valid worker files found!")
+    
+    # Collect from valid files
+    for worker_file in valid_files:
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                results_group = h5_in['results']
+                for key in results_group.keys():
+                    all_results.append({
+                        'farm_id': results_group[key].attrs['farm_id'],
+                        'layout_type': results_group[key].attrs['layout_type'],
+                        'seed': results_group[key].attrs['seed'],
+                        'x': results_group[key]['x'][:],
+                        'y': results_group[key]['y'][:],
+                        'aep': results_group[key].attrs['aep'],
+                        'profit': results_group[key].attrs['profit']
+                    })
+        except Exception as e:
+            logging.error(f"Error reading {worker_file}: {e}")
+            continue
+    
+    # Save collected results
+    save_results(all_results, output_file)
+    return len(all_results)
+```
+
+## 2. Add periodic checkpointing to workers:
+
+```python
+def optimize_layout_batch(args):
+    """Process a batch of optimization tasks with periodic saving."""
+    tasks, worker_id, temp_dir = args
+    worker_file = os.path.join(temp_dir, f'worker_{worker_id}.h5')
+    
+    # Create a temporary file for atomic writes
+    temp_file = worker_file + '.tmp'
+    results = []
+    
+    for i, task in enumerate(tasks):
+        try:
+            result = optimize_single_layout(task)
+            results.append(result)
+            
+            # Save periodically (every 10 tasks)
+            if (i + 1) % 10 == 0:
+                save_results(results, temp_file)
+                # Atomic rename
+                os.replace(temp_file, worker_file)
+                
+        except Exception as e:
+            logging.error(f"Worker {worker_id} error on task {task}: {e}")
+            continue
+    
+    # Final save
+    if results:
+        save_results(results, temp_file)
+        os.replace(temp_file, worker_file)
+    
+    return len(results)
+```
+
+## 3. Add recovery mechanism:
+
+```python
+def recover_partial_results(temp_dir, output_file):
+    """Recover any partial results from worker files."""
+    worker_files = glob.glob(os.path.join(temp_dir, 'worker_*.h5'))
+    
+    if not worker_files:
+        logging.warning("No worker files found for recovery")
+        return 0
+    
+    logging.info(f"Found {len(worker_files)} worker files to recover")
+    
+    try:
+        count = collect_results(worker_files, output_file)
+        logging.info(f"Successfully recovered {count} results")
+        return count
+    except Exception as e:
+        logging.error(f"Recovery failed: {e}")
+        return 0
+```
+
+## 4. Modify main function with better error handling:
+
+```python
+def main():
+    # ... setup code ...
+    
+    try:
+        # Run optimizations
+        with mp.Pool(processes=n_workers) as pool:
+            results = []
+            for result in tqdm(
+                pool.imap_unordered(optimize_layout_batch, task_batches),
+                total=len(task_batches),
+                desc="Optimizing layouts"
+            ):
+                results.append(result)
+        
+        completed_count = sum(results)
+        logging.info(f"Completed {completed_count}/{len(all_tasks)} optimizations")
+        
+    except KeyboardInterrupt:
+        logging.warning("Process interrupted by user")
+        pool.terminate()
+        pool.join()
+    except Exception as e:
+        logging.error(f"Error during optimization: {e}")
+    finally:
+        # Always try to collect whatever results we have
+        logging.info("Collecting results...")
+        try:
+            final_count = collect_results(worker_files, output_file)
+            logging.info(f"Successfully saved {final_count} results to {output_file}")
+        except Exception as e:
+            logging.error(f"Failed to collect results: {e}")
+            # Try recovery
+            recovered = recover_partial_results(temp_dir, output_file + '.recovered')
+            if recovered > 0:
+                logging.info(f"Recovered {recovered} results to {output_file}.recovered")
+```
+
+## 5. To recover your current data:
+
+```python
+import glob
+import h5py
+import logging
+
+def emergency_recovery(temp_dir, output_file):
+    """Emergency recovery function for corrupted worker files."""
+    worker_files = glob.glob(os.path.join(temp_dir, 'worker_*.h5*'))
+    recovered_data = []
+    
+    for file_path in worker_files:
+        print(f"Attempting to recover: {file_path}")
+        try:
+            # Try different modes in case file is partially written
+            for mode in ['r', 'r+']:
+                try:
+                    with h5py.File(file_path, mode) as f:
+                        if 'results' in f:
+                            for key in f['results'].keys():
+                                try:
+                                    result = {
+                                        'farm_id': f['results'][key].attrs.get('farm_id'),
+                                        'layout_type': f['results'][key].attrs.get('layout_type'),
+                                        'seed': f['results'][key].attrs.get('seed'),
+                                        'aep': f['results'][key].attrs.get('aep'),
+                                        'profit': f['results'][key].attrs.get('profit')
+                                    }
+                                    if all(v is not None for v in result.values()):
+                                        recovered_data.append(result)
+                                except:
+                                    continue
+                    break
+                except:
+                    continue
+        except Exception as e:
+            print(f"Could not recover {file_path}: {e}")
+    
+    print(f"Recovered {len(recovered_data)} results")
+    
+    # Save recovered data
+    if recovered_data:
+        with h5py.File(output_file, 'w') as f:
+            results_group = f.create_group('results')
+            for i, result in enumerate(recovered_data):
+                key = f"farm_{result['farm_id']}_type_{result['layout_type']}_seed_{result['seed']}"
+                result_group = results_group.create_group(key)
+                for k, v in result.items():
+                    result_group.attrs[k] = v
+    
+    return len(recovered_data)
+
+# Run recovery
+recovered = emergency_recovery('./temp_optimization/', 'recovered_results.h5')
+```
+
+This approach will:
+1. Validate files before trying to read them
+2. Use atomic file operations to prevent corruption
+3. Save results periodically
+4. Gracefully handle errors and attempt recovery
+5. Provide tools to recover partial data from corrupted runs

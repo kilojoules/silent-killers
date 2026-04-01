@@ -1,0 +1,139 @@
+Based on the error traceback and log output, here's a precise diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: One worker process failed to properly write its HDF5 output file (likely due to a crash, timeout, or disk error), resulting in a corrupted/incomplete file with missing HDF5 signature.
+2. **Why It Happened**:
+   - The progress bar showed "3000/3000" complete because workers *reported completion* before finalizing file writes (common race condition in multiprocessing).
+   - The main process later crashed when trying to read the corrupted file during aggregation (`OSError: file signature not found`).
+3. **Critical Flaw**: The aggregation code lacks validation for worker file integrity. It assumes all reported "completed" files are valid HDF5 files.
+
+### Solution: Modify Aggregation Code
+Add **robust file validation** during result aggregation. This ensures:
+- Corrupted files are detected early
+- Process exits cleanly with actionable error
+- Preserves valid results for recovery
+
+#### Step-by-Step Code Changes
+**Locate the aggregation loop** (where worker files are read post-processing). In your traceback, this is around line 448 in `main()`.
+
+**Replace** the current file-reading code with this enhanced version:
+
+```python
+import h5py
+import logging
+import sys
+import os
+
+# ... [existing code] ...
+
+def validate_worker_file(file_path):
+    """Check if file is valid HDF5 without loading data"""
+    if not os.path.exists(file_path):
+        return False, "File not found"
+    
+    try:
+        # Lightweight check: verify HDF5 signature
+        with open(file_path, 'rb') as f:
+            if f.read(8) != b'\x89HDF\r\n\x1a\n':
+                return False, "Invalid HDF5 signature"
+        
+        # Optional: Check for minimal HDF5 structure
+        with h5py.File(file_path, 'r') as f:
+            if not f.keys():  # Check for at least one dataset
+                return False, "Empty HDF5 file"
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    # ... [existing worker execution code] ...
+    
+    # BEFORE: Simple file reading loop (vulnerable)
+    # for worker_file in worker_files:
+    #     with h5py.File(worker_file, 'r') as h5_in:  # CRASHES HERE
+    
+    # NEW: Validated aggregation with error isolation
+    successful = 0
+    failed_files = []
+    
+    for worker_file in worker_files:
+        is_valid, reason = validate_worker_file(worker_file)
+        
+        if not is_valid:
+            failed_files.append((worker_file, reason))
+            continue
+            
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... [your existing result processing code] ...
+                successful += 1
+        except Exception as e:
+            failed_files.append((worker_file, f"Processing error: {str(e)}"))
+    
+    # Report results
+    total = len(worker_files)
+    logging.info(f"Completed {successful}/{total} optimizations successfully")
+    
+    # Handle failures cleanly
+    if failed_files:
+        logging.error("==================================================")
+        logging.error("CRITICAL: Invalid worker files detected!")
+        logging.error(f"Failed to process {len(failed_files)} files:")
+        
+        for file, reason in failed_files:
+            # Extract farm/type/seed from filename for recovery
+            parts = os.path.basename(file).split('_')
+            farm_id = parts[0].replace('farm', '') if len(parts) > 0 else 'N/A'
+            type_id = parts[1].replace('type', '') if len(parts) > 1 else 'N/A'
+            seed = parts[2].replace('seed', '').split('.')[0] if len(parts) > 2 else 'N/A'
+            
+            logging.error(f"  • File: {file}")
+            logging.error(f"    Reason: {reason}")
+            logging.error(f"    Target: farm={farm_id}, type={type_id}, seed={seed}")
+            logging.error(f"    Recovery command: python precompute_farm_layouts.py --farm {farm_id} --type {type_id} --seed {seed}")
+        
+        logging.error("==================================================")
+        logging.error("Exiting to prevent corrupted data propagation.")
+        sys.exit(1)  # Clean failure with error code
+    
+    # ... [continue with valid results] ...
+```
+
+### Key Improvements
+1. **Pre-Validation**:
+   - Checks HDF5 signature *before* opening with `h5py` (avoids expensive open operations)
+   - Verifies file exists and has minimal HDF5 structure
+2. **Error Isolation**:
+   - Failed files don't crash the entire process
+   - Detailed error context including farm/type/seed for recovery
+3. **Actionable Recovery**:
+   - Auto-generates re-run commands for failed jobs
+   - Preserves all valid results (no need to redo 2999 successes)
+4. **Clean Exit**:
+   - No traceback on invalid files
+   - Clear error formatting for quick diagnosis
+   - Non-zero exit code for automation pipelines
+
+### Why This Works
+- **Signature Check**: The 8-byte HDF5 magic number (`\x89HDF\r\n\x1a\n`) is the *only* reliable way to detect true HDF5 files before full open
+- **Atomic Validation**: Separates file existence check from HDF5 structure check
+- **Recovery Focus**: Extracts job parameters directly from filenames (assuming standard naming like `farm9_type5_seed49.h5`)
+
+### Recovery Instructions for Your Case
+1. Run the modified script - it will immediately report the corrupted file
+2. Note the farm/type/seed from the error log
+3. Re-run **only the failed job** using the generated command:
+   ```bash
+   python precompute_farm_layouts.py --farm 9 --type 5 --seed [FAILED_SEED]
+   ```
+4. Replace the corrupted file with the new valid output
+
+> 💡 **Pro Tip**: Add this to your worker processes to prevent future corruption:
+> ```python
+> # In worker code before final save
+> temp_file = f"{original_path}.tmp"
+> save_results(temp_file)  # Write to temp file first
+> os.replace(temp_file, original_path)  # Atomic rename (prevents partial files)
+> ```
+
+This solution ensures your pipeline fails *gracefully* on worker errors while maximizing recoverability - no more lost 9-hour computations!

@@ -1,0 +1,116 @@
+Based on the error traceback and log output, here's a clear diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: The main process fails when trying to read a worker-generated HDF5 file because **one file is invalid/corrupted** (specifically, it's missing the HDF5 file signature).
+   - Error: `OSError: Unable to synchronously open file (file signature not found)`
+   - This occurs during the result aggregation phase *after* all workers report completion (progress bar shows 3000/3000).
+
+2. **Root Cause**:
+   - A worker process likely **crashed during file writing** (e.g., disk full, sudden termination), leaving an incomplete/corrupted HDF5 file.
+   - The main process assumes all worker files are valid when starting aggregation, but has no validation for file integrity.
+   - Current error handling fails to catch this specific file corruption scenario.
+
+3. **Why Logs Show "2999/3000 Success"**:
+   - The progress bar (updated by workers) shows 3000/3000 because workers *started* their tasks.
+   - The log `Completed 2999/3000 optimizations successfully` is printed *before* aggregation starts (it counts worker completions, not valid files).
+   - **Critical flaw**: The script doesn't verify file validity during aggregation, causing the crash when reading the corrupted file.
+
+### Solution
+Modify the result aggregation code to **validate each worker file before processing** and fail cleanly if any file is invalid. Here's the precise fix:
+
+#### Step 1: Add File Validation Check
+Replace the current file-reading logic (around line 448 in your traceback) with this robust version:
+
+```python
+import os
+import sys
+import h5py
+
+# ... [existing code] ...
+
+def is_valid_h5_file(filepath):
+    """Check if a file is a valid HDF5 file by verifying its signature."""
+    if not os.path.exists(filepath):
+        return False
+    try:
+        with open(filepath, 'rb') as f:
+            # HDF5 signature is 8 bytes: \211HDF\r\n\032\n
+            signature = f.read(8)
+            return signature == b'\x89HDF\r\n\x1a\n'
+    except:
+        return False
+
+# In your main aggregation loop (replace the current h5py.File block):
+successful_results = []
+for worker_file in worker_files:
+    # FIRST: Validate file integrity BEFORE opening with h5py
+    if not is_valid_h5_file(worker_file):
+        logging.error(f"INVALID WORKER FILE: {worker_file} (missing/corrupted HDF5 signature)")
+        logging.error("Halting process to prevent partial data collection.")
+        sys.exit(1)  # Clean exit with error code
+    
+    # ONLY proceed if file is valid
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... [existing data reading logic] ...
+            successful_results.append(data)
+    except Exception as e:
+        logging.error(f"Failed to process valid file {worker_file}: {str(e)}")
+        sys.exit(1)
+
+logging.info(f"Completed {len(successful_results)}/{len(worker_files)} optimizations successfully")
+```
+
+#### Key Improvements
+1. **Pre-Validation Check**:
+   - Uses a low-level byte check (`is_valid_h5_file()`) to verify the HDF5 signature *before* attempting `h5py.File`.
+   - Catches corruption cases that `h5py` would fail on (like your traceback).
+
+2. **Clean Failure**:
+   - Immediately exits with `sys.exit(1)` on invalid files (no traceback).
+   - Explicit error logs identify the problematic file.
+
+3. **Safety**:
+   - Checks file existence and signature *before* heavy I/O operations.
+   - Prevents partial result collection (avoids silently skipping bad files).
+
+4. **Recovery Ready**:
+   - Logs the exact corrupted filename (e.g., `INVALID WORKER FILE: results/worker_2999.h5`).
+   - You can now:
+     - Delete the corrupted file
+     - Re-run *only* the failed job (using its seed/farm ID from the filename)
+     - Merge results manually
+
+### Why This Works
+- **Detects the exact issue**: Your error (`file signature not found`) is explicitly checked by the signature byte comparison.
+- **Fails early**: Stops *before* `h5py` tries to open the file (avoiding unhandled exceptions).
+- **No false positives**: The 8-byte HDF5 signature is definitive for file validity.
+- **Preserves workflow**: Only halts if a file is fundamentally unusable (not on transient errors).
+
+### Additional Recommendations
+1. **Worker-Side Safeguards** (prevent future corruption):
+   ```python
+   # In worker processes BEFORE writing results:
+   import tempfile
+   import shutil
+
+   # Write to temp file first, then atomic move
+   temp_path = worker_file + ".tmp"
+   with h5py.File(temp_path, 'w') as f:
+       # ... write data ...
+   shutil.move(temp_path, worker_file)  # Atomic replacement
+   ```
+   This ensures workers never leave partially written files.
+
+2. **Recovery Command** (for your current run):
+   ```bash
+   # 1. Find corrupted file (from error logs)
+   grep "INVALID WORKER FILE" your_log.log
+
+   # 2. Re-run ONLY the failed job (example for seed=42, farm=9, type=5)
+   python precompute_farm_layouts.py --seed 42 --farm 9 --type 5 --output results/worker_2999.h5
+
+   # 3. Rerun main aggregation (now all files are valid)
+   ```
+
+This solution guarantees your pipeline will **fail cleanly with actionable diagnostics** for any worker file corruption, while preserving the ability to recover missing data. The pre-validation check is critical—HDF5 files without valid signatures *cannot* be recovered by `h5py`, so early detection is essential.

@@ -1,0 +1,230 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted (the "file signature not found" error typically means the file isn't a valid HDF5 file). The script successfully completed 2999 out of 3000 optimizations, but failed when trying to consolidate the results.
+
+Here's how to modify the script to handle this more robustly:
+
+## 1. Add validation before consolidation:
+
+```python
+def validate_worker_file(filepath):
+    """Validate that a worker file can be opened and contains expected data."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Check if file can be opened and has content
+            if len(f.keys()) == 0:
+                return False, "File is empty"
+            # You could add more specific checks here
+            return True, "Valid"
+    except Exception as e:
+        return False, str(e)
+
+def consolidate_results(output_file, worker_files, total_layouts):
+    """Consolidate results from worker files into final output file."""
+    
+    # First, validate all worker files
+    valid_files = []
+    invalid_files = []
+    
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_worker_file(worker_file)
+        if is_valid:
+            valid_files.append(worker_file)
+        else:
+            invalid_files.append((worker_file, error_msg))
+            logger.error(f"Invalid worker file {worker_file}: {error_msg}")
+    
+    if invalid_files:
+        logger.warning(f"Found {len(invalid_files)} invalid worker files out of {len(worker_files)}")
+        # Decide whether to continue with valid files or abort
+        if len(valid_files) == 0:
+            raise ValueError("No valid worker files found!")
+    
+    # Continue with consolidation using only valid files
+    with h5py.File(output_file, 'w') as h5_out:
+        layout_count = 0
+        for worker_file in valid_files:
+            try:
+                with h5py.File(worker_file, 'r') as h5_in:
+                    # ... rest of consolidation logic
+            except Exception as e:
+                logger.error(f"Error processing {worker_file}: {e}")
+                continue
+```
+
+## 2. Add checkpointing to workers:
+
+```python
+def worker_process(worker_id, task_queue, result_queue, worker_file):
+    """Worker process that handles optimization tasks."""
+    
+    # Create a temporary file first, then rename when complete
+    temp_file = f"{worker_file}.tmp"
+    
+    try:
+        with h5py.File(temp_file, 'w') as h5f:
+            while True:
+                task = task_queue.get()
+                if task is None:  # Poison pill
+                    break
+                
+                farm_idx, farm_type, seed = task
+                
+                try:
+                    # ... optimization logic ...
+                    
+                    # Flush to disk periodically
+                    h5f.flush()
+                    
+                except Exception as e:
+                    logger.error(f"Worker {worker_id} error: {e}")
+                    result_queue.put((farm_idx, farm_type, seed, False, str(e)))
+        
+        # Only rename to final name if everything succeeded
+        os.rename(temp_file, worker_file)
+        
+    except Exception as e:
+        logger.error(f"Worker {worker_id} fatal error: {e}")
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+```
+
+## 3. Add recovery mechanism for partial data:
+
+```python
+def recover_partial_results(worker_files, output_file):
+    """Attempt to recover as much data as possible from worker files."""
+    
+    recovered_count = 0
+    failed_files = []
+    
+    with h5py.File(output_file, 'w') as h5_out:
+        for worker_file in worker_files:
+            if not os.path.exists(worker_file):
+                logger.warning(f"Worker file {worker_file} does not exist")
+                continue
+                
+            try:
+                # Try to open with different modes if standard fails
+                for mode in ['r', 'r+']:
+                    try:
+                        with h5py.File(worker_file, mode) as h5_in:
+                            # Copy whatever data we can access
+                            for key in h5_in.keys():
+                                try:
+                                    h5_in.copy(key, h5_out)
+                                    recovered_count += 1
+                                except Exception as e:
+                                    logger.warning(f"Could not copy {key}: {e}")
+                        break
+                    except:
+                        continue
+                else:
+                    # If no mode worked
+                    failed_files.append(worker_file)
+                    
+            except Exception as e:
+                logger.error(f"Could not recover from {worker_file}: {e}")
+                failed_files.append(worker_file)
+    
+    logger.info(f"Recovered {recovered_count} layouts")
+    if failed_files:
+        logger.error(f"Failed to recover from: {failed_files}")
+    
+    return recovered_count
+```
+
+## 4. Modify the main function to handle errors gracefully:
+
+```python
+def main():
+    # ... setup code ...
+    
+    try:
+        # Run optimization
+        completed_count = run_parallel_optimization(...)
+        
+        logger.info(f"Completed {completed_count}/{total_layouts} optimizations successfully")
+        
+        # Validate before consolidation
+        worker_files = [f'worker_{i}_results.h5' for i in range(num_workers)]
+        
+        try:
+            consolidate_results(args.output_file, worker_files, total_layouts)
+        except Exception as e:
+            logger.error(f"Consolidation failed: {e}")
+            logger.info("Attempting recovery...")
+            
+            # Try recovery
+            recovery_file = f"{args.output_file}.recovered"
+            recovered = recover_partial_results(worker_files, recovery_file)
+            
+            if recovered > 0:
+                logger.info(f"Recovered {recovered} results to {recovery_file}")
+            else:
+                logger.error("Recovery failed - no data could be salvaged")
+                
+    except KeyboardInterrupt:
+        logger.info("Process interrupted by user")
+    except Exception as e:
+        logger.error(f"Fatal error: {e}")
+        raise
+    finally:
+        # Cleanup
+        cleanup_worker_files()
+```
+
+## 5. Add a utility script to check/recover existing data:
+
+```python
+#!/usr/bin/env python3
+"""Utility to check and recover data from worker files."""
+
+import h5py
+import os
+import sys
+import glob
+
+def check_worker_files(pattern="worker_*_results.h5"):
+    """Check all worker files matching pattern."""
+    
+    files = glob.glob(pattern)
+    print(f"Found {len(files)} worker files")
+    
+    valid_files = []
+    corrupted_files = []
+    
+    for f in files:
+        try:
+            with h5py.File(f, 'r') as h5f:
+                num_keys = len(h5f.keys())
+                print(f"✓ {f}: {num_keys} layouts")
+                valid_files.append((f, num_keys))
+        except Exception as e:
+            print(f"✗ {f}: {e}")
+            corrupted_files.append(f)
+    
+    total_layouts = sum(count for _, count in valid_files)
+    print(f"\nSummary: {len(valid_files)} valid files with {total_layouts} total layouts")
+    print(f"         {len(corrupted_files)} corrupted files")
+    
+    return valid_files, corrupted_files
+
+if __name__ == "__main__":
+    valid, corrupted = check_worker_files()
+    
+    if valid and input("\nAttempt recovery? (y/n): ").lower() == 'y':
+        # Run recovery process
+        recover_partial_results([f for f, _ in valid], "recovered_data.h5")
+```
+
+To recover your current data, you can:
+
+1. Run the check utility to see which worker files are valid
+2. Use the recovery function to extract data from valid files
+3. Identify which specific optimizations failed by comparing the recovered data with your expected 3000 layouts
+
+The key improvements are:
+- Validate files before trying to read them
+- Use temporary files that are renamed only on success
+- Add recovery mechanisms for partial data
+- Better error handling throughout
+- Utility scripts for post-mortem analysis

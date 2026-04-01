@@ -1,0 +1,199 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files is corrupted** (incomplete write, premature termination, or disk failure). The error occurs during the main process's attempt to read results from worker processes.
+
+**Root cause:** Worker processes likely crashed or were terminated mid-write, leaving truncated HDF5 files. The main process doesn't validate file integrity until the very end—after all work is "done."
+
+---
+
+# Solution: Robust Error Detection & Clean Shutdown
+
+Here's how to modify your script:
+
+## 1. **Add File Validation Before Reading**
+
+```python
+import h5py
+import os
+from pathlib import Path
+
+def validate_hdf5_file(filepath, timeout=5):
+    """
+    Validate that an HDF5 file is readable and not corrupted.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r', swmr=False) as f:
+            # Try to access the file structure
+            _ = list(f.keys())
+        return True, None
+    except OSError as e:
+        return False, f"HDF5 corruption: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+```
+
+## 2. **Monitor Worker Files During Execution**
+
+```python
+import threading
+import time
+from collections import defaultdict
+
+class FileHealthMonitor:
+    def __init__(self, check_interval=30):
+        self.check_interval = check_interval
+        self.corrupted_files = []
+        self.lock = threading.Lock()
+        self.running = False
+    
+    def start(self, worker_files):
+        """Start background monitoring of worker files"""
+        self.running = True
+        self.worker_files = worker_files
+        thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        thread.start()
+    
+    def _monitor_loop(self):
+        """Periodically check if files are being written correctly"""
+        while self.running:
+            for filepath in self.worker_files:
+                if os.path.exists(filepath):
+                    is_valid, error = validate_hdf5_file(filepath)
+                    if not is_valid:
+                        with self.lock:
+                            if filepath not in self.corrupted_files:
+                                self.corrupted_files.append(filepath)
+                                logging.error(f"Corrupted file detected: {filepath} - {error}")
+            time.sleep(self.check_interval)
+    
+    def stop(self):
+        self.running = False
+    
+    def get_corrupted(self):
+        with self.lock:
+            return self.corrupted_files.copy()
+```
+
+## 3. **Enhanced Main Loop with Validation**
+
+```python
+def main():
+    # ... your setup code ...
+    
+    worker_files = [...]  # List of all expected worker output files
+    monitor = FileHealthMonitor(check_interval=60)
+    monitor.start(worker_files)
+    
+    try:
+        # Run your multiprocessing pool
+        with mp.Pool(processes=num_workers) as pool:
+            results = pool.starmap_async(worker_function, tasks)
+            
+            # Wait with timeout and check for early corruption
+            try:
+                results.get(timeout=TOTAL_TIMEOUT)
+            except mp.TimeoutError:
+                logging.error("Multiprocessing timeout!")
+                pool.terminate()
+                pool.join()
+                raise
+        
+        # Check for corrupted files BEFORE attempting to read
+        corrupted = monitor.get_corrupted()
+        if corrupted:
+            logging.error(f"Found {len(corrupted)} corrupted files during execution")
+            for f in corrupted:
+                logging.error(f"  - {f}")
+            raise RuntimeError(f"Worker files corrupted during execution: {corrupted}")
+        
+        # NOW safely read all worker files
+        logging.info("All worker files validated. Beginning merge...")
+        for worker_file in worker_files:
+            is_valid, error = validate_hdf5_file(worker_file)
+            if not is_valid:
+                logging.error(f"Final validation failed: {worker_file} - {error}")
+                raise RuntimeError(f"Cannot read worker file: {worker_file}")
+            
+            # Safe read
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... process results ...
+                pass
+    
+    finally:
+        monitor.stop()
+```
+
+## 4. **Add Checkpointing to Worker Processes**
+
+```python
+def worker_function(task_params):
+    """Modified worker with atomic writes"""
+    try:
+        # Do work
+        results = compute_results(task_params)
+        
+        # Write to temporary file first
+        temp_file = f"{output_file}.tmp"
+        with h5py.File(temp_file, 'w') as f:
+            f.create_dataset('results', data=results)
+        
+        # Atomic rename (safer than direct write)
+        os.replace(temp_file, output_file)
+        
+        logging.info(f"Successfully wrote {output_file}")
+        return True
+    
+    except Exception as e:
+        logging.error(f"Worker failed: {e}")
+        # Clean up temp file if it exists
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
+```
+
+## 5. **Recovery Strategy**
+
+```python
+def recover_from_corruption(output_dir, backup_dir):
+    """
+    Identify which seeds/farms need to be recomputed
+    """
+    corrupted = []
+    for worker_file in Path(output_dir).glob("*.h5"):
+        is_valid, _ = validate_hdf5_file(worker_file)
+        if not is_valid:
+            corrupted.append(worker_file)
+    
+    if corrupted:
+        logging.warning(f"Found {len(corrupted)} corrupted files. Extracting failed tasks...")
+        failed_tasks = []
+        for cf in corrupted:
+            # Parse filename to extract task parameters
+            # e.g., "farm_9_type_5_seed_49.h5"
+            parts = cf.stem.split('_')
+            failed_tasks.append(parts)
+        
+        return failed_tasks
+    return []
+```
+
+---
+
+# Summary of Changes
+
+| Issue | Solution |
+|-------|----------|
+| No pre-validation | Add `validate_hdf5_file()` before reading |
+| Silent corruption | Background monitor detects issues early |
+| No recovery info | Log which files failed for recomputation |
+| Unsafe writes | Use temp file + atomic rename |
+| No graceful shutdown | Try/finally ensures cleanup |
+
+This approach will **catch corruption during execution** rather than at the end, allowing you to identify and rerun only the failed seeds.

@@ -1,0 +1,126 @@
+Thanks for sharing your code! Here's my overall impression and suggestions, followed by a refactored modular version focusing on clean instantiation of the wind farm model (`wfm`) and keeping all the logic for deficit settings, MODEL, and UPSTREAM intact.
+
+---
+
+### General feedback on your approach:
+
+- **Good use of py_wake and BayesianOptimization:** You effectively use py_wake's models, xarray for data handling, and BayesianOptimization for parameter tuning.
+- **Error metric:** RMSE is a reasonable choice, but I agree that reporting averages and 90th percentiles (p90) of errors will give more insight into error distribution and outliers.
+- **Flow field plotting:** Currently, you plot observed, predicted, and difference fields per time step — this is good for qualitative assessment. Aggregated error statistics and maybe spatial plots of p90 errors would add value.
+- **Code structure:** The code is quite monolithic. The evaluation function `evaluate_rmse` mixes a lot of logic, and creating the wind farm model `wfm` is repeated in multiple places with slight modifications. Modularizing code will improve readability, maintainability, and make testing/debugging easier.
+
+---
+
+### Suggested improvements & modularization ideas:
+
+1. **Wind Farm Model Factory function:** Create a function `create_wfm(params, model, downwind)` that returns a configured `All2AllIterative` instance based on parameters, model type, and flow direction. This encapsulates all deficit/turbulence/blockage logic.
+
+2. **Evaluation function:** Simplify `evaluate_rmse` by calling `create_wfm` and running simulations. Make sure the deficit comparisons use consistent velocity or deficit quantities (you mentioned `flow_map.WS_eff` is velocity, but reference data has deficits — so convert accordingly).
+
+3. **Error reporting:** Modify evaluation to return RMSE, mean error, and p90 error — or return the full error array so you can compute those metrics after.
+
+4. **Plotting:** Separate plotting logic from evaluation to keep concerns clean.
+
+---
+
+### Example refactor (key parts only):
+
+```python
+def create_wfm(params, model, downwind, site, turbine):
+    """
+    Create the wind farm model with specified parameters, model type, and flow direction.
+    Keeps all deficit and MODEL/UPSTREAM logic intact.
+    """
+    # Prepare deficit, turbulence, blockage models
+    if downwind:
+        if model == 1:
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            blockage_args = {}
+        else:  # model == 2
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'], cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'], ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel())
+            wake_deficitModel.WS_key = 'WS_jlk'
+            blockage_args = {}
+    else:  # Upwind
+        def_args = {}
+        turb_args = {}
+        wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+        blockage_args = {
+            'ss_alpha': params['ss_alpha'],
+            'ss_beta': params['ss_beta'],
+            'r12p': np.array([params['rp1'], params['rp2']]),
+            'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+        }
+        if model == 2:
+            blockage_args['groundModel'] = Mirror()
+
+    blockage_deficitModel = SelfSimilarityDeficit2020(**blockage_args) if blockage_args else SelfSimilarityDeficit2020(groundModel=Mirror())
+
+    turb_model = CrespoHernandez(**turb_args) if turb_args else CrespoHernandez()
+
+    wfm = All2AllIterative(site, turbine,
+                           wake_deficitModel=wake_deficitModel,
+                           superpositionModel=LinearSum(),
+                           deflectionModel=None,
+                           turbulenceModel=turb_model,
+                           blockage_deficitModel=blockage_deficitModel)
+    return wfm
+
+
+def evaluate_rmse(**params):
+    wfm = create_wfm(params, MODEL, DOWNWIND, site, turbine)
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+    flow_map = None
+    for tt in range(full_ws.size):
+        fm = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y), time=[tt])['WS_eff']
+        flow_map = fm if flow_map is None else xr.concat([flow_map, fm], dim='time')
+
+    # Convert flow_map velocity to deficit to match observed_deficit
+    # Deficit = 1 - (model velocity / free stream velocity)
+    # sim_res.WS is free stream wind speed for each time step
+    deficit_pred = 1 - (flow_map / sim_res.WS.isel(h=0))
+
+    # Interpolate observed deficits
+    obs_deficits = []
+    for t in range(flow_map.time.size):
+        sim_t = sim_res.isel(time=t, wt=0)
+        obs_def = flow_roi.deficits.interp(ct=sim_t.CT, ti=sim_t.TI, z=0).T
+        obs_deficits.append(obs_def)
+    observed_deficit = xr.concat(obs_deficits, dim='time')
+
+    error = observed_deficit - deficit_pred
+
+    rmse = float(np.sqrt((error ** 2).mean(['x', 'y']).mean('time')))
+    mean_err = float(error.mean(['x', 'y']).mean('time'))
+    p90_err = float(np.percentile(np.abs(error.values), 90))
+
+    if np.isnan(rmse):
+        return -0.5
+    # Return negative RMSE for BayesianOptimization (maximize)
+    return -rmse
+
+
+# Then your optimizer setup remains the same, just pass this `evaluate_rmse` function.
+
+```
+
+---
+
+### Additional notes:
+
+- Make sure that `flow_map.WS_eff` and `sim_res.WS` are consistent in dimensions and units.
+- The deficit calculation is crucial since your observations are **deficits** but `WS_eff` is wind speed. Using `deficit_pred = 1 - (model velocity / free stream velocity)` ensures apples-to-apples comparison.
+- You can implement a separate function to plot average and p90 error fields spatially after evaluation.
+- For more modularity, separate data loading, model creation, evaluation, and plotting into distinct functions or even classes.
+
+---
+
+If you want, I can help you write a full modular script or Jupyter notebook with these improvements — just let me know!

@@ -1,0 +1,101 @@
+Based on the traceback and log output, here's a precise diagnosis and solution:
+
+### Diagnosis
+1. **Core Issue**: One worker file (likely the 3000th) is **invalid/corrupted HDF5** despite workers reporting "success".
+   - Error `OSError: Unable to synchronously open file (file signature not found)` indicates the file:
+     - Is **not a valid HDF5 file** (missing HDF5 signature/header)
+     - Was likely **incompletely written** (e.g., worker crashed during file write)
+     - Might be **0 bytes** or contain partial/corrupted data
+
+2. **Root Cause**:
+   - Worker processes report "success" **before ensuring file integrity** (e.g., after computation but before/during file write)
+   - Main process assumes all worker files are valid during aggregation
+   - No validation of worker file integrity during aggregation step
+
+3. **Why 2999/3000 "Successes"?**
+   - Workers likely report success when computation completes, **not when file is safely written**
+   - Corrupted file exists on disk (so counted as "success") but is unreadable
+
+### Solution
+Modify the **aggregation step** (where main process reads worker files) to **validate file integrity** before processing. Add this *before* your existing aggregation code:
+
+```python
+# ADD THIS AT THE START OF YOUR AGGREGATION STEP (AFTER POOL JOINS)
+import os
+import h5py
+
+# Critical: Verify ALL worker files are VALID HDF5 before processing
+for worker_file in worker_files:
+    # Check if file exists and has content
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file missing: {worker_file}")
+    if os.path.getsize(worker_file) < 100:  # HDF5 files >100 bytes when valid
+        raise ValueError(f"Invalid worker file (too small): {worker_file}")
+    
+    # Verify HDF5 signature integrity
+    try:
+        with h5py.File(worker_file, 'r') as f:
+            # Minimal read to confirm file structure
+            _ = f.keys()  # Force header validation
+    except (OSError, IOError) as e:
+        raise ValueError(f"Corrupted HDF5 file: {worker_file} - {str(e)}") from e
+
+# ... [REST OF YOUR AGGREGATION CODE] ...
+```
+
+### Key Improvements
+1. **Pre-Aggregation Validation**:
+   - Checks file existence and minimum size (HDF5 files are >100 bytes when valid)
+   - Attempts minimal read (`f.keys()`) to verify HDF5 header integrity
+   - **Fails immediately** on first invalid file with actionable error
+
+2. **Why This Works**:
+   - Catches **all HDF5 corruption cases** (missing signature, truncated files, partial writes)
+   - Validates *before* aggregation starts (prevents partial processing)
+   - Provides clear diagnostics (`Corrupted HDF5 file: ...`)
+
+3. **Placement**:
+   - Insert **right after worker pool completes** but **before reading any files**
+   - Example structure:
+     ```python
+     with Pool(...) as pool:
+         pool.map(...)
+     # ADD VALIDATION HERE <<<
+     for worker_file in worker_files:
+         with h5py.File(...) as f:  # Original aggregation
+     ```
+
+### Why Previous Approach Failed
+- Workers reported "success" prematurely (after computation, before file write)
+- Main process assumed all files were valid (no integrity checks during aggregation)
+- Error only surfaced when trying to read the corrupted file, crashing mid-aggregation
+
+### Additional Recommendations
+1. **Fix Worker Process** (to prevent corruption):
+   ```python
+   # IN YOUR WORKER FUNCTION
+   try:
+       # ... do computation ...
+       temp_file = worker_file + ".tmp"
+       with h5py.File(temp_file, 'w') as f:
+           f.create_dataset("layout", data=result)
+       os.replace(temp_file, worker_file)  # Atomic rename
+   except Exception as e:
+       if os.path.exists(temp_file):
+           os.remove(temp_file)
+       raise  # Propagate error to main
+   ```
+   - **Why**: Ensures files are either:
+     - Fully written (via atomic rename), or
+     - Not present at all (no partial files)
+
+2. **Recover Missing Data**:
+   - Identify the bad file from logs (look for last processed farm/seed before crash)
+   - Rerun **only that specific job** (e.g., `farm=9, type=5, seed=49` from your log)
+   - Replace corrupted file with new valid one
+
+> **Critical**: The aggregation validation *must* run before any file processing. This guarantees either:
+> - **All files are valid** → Aggregation succeeds, or
+> - **First invalid file stops process cleanly** → No partial results, clear error for recovery
+
+This solution ensures your pipeline fails fast with diagnostics when worker files are invalid, while the worker-side fix prevents corruption at the source.

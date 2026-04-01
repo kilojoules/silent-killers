@@ -1,0 +1,184 @@
+# Diagnosis
+
+The issue is clear: **One or more worker-generated HDF5 files are corrupted** (likely incomplete writes during multiprocessing). The main process tries to read them at line 448 and crashes instead of handling the error gracefully.
+
+The problem occurs because:
+1. Workers write to HDF5 files in parallel
+2. A worker crashes/is interrupted mid-write, leaving a corrupted file
+3. Main process attempts to read all worker files without validation
+4. The join operation waits for all workers, but doesn't verify file integrity
+
+## Solution: Add Robust File Validation
+
+Here's how to modify your script:
+
+```python
+import h5py
+import os
+from pathlib import Path
+import logging
+
+logger = logging.getLogger(__name__)
+
+def validate_h5_file(filepath, min_size_bytes=1024):
+    """
+    Validate HDF5 file integrity before reading.
+    
+    Returns:
+        tuple: (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) < min_size_bytes:
+        return False, f"File too small ({os.path.getsize(filepath)} bytes): {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Attempt to read file signature and basic structure
+            _ = f.keys()  # Force read of file structure
+        return True, None
+    except (OSError, RuntimeError) as e:
+        return False, f"HDF5 corruption: {str(e)}"
+
+def collect_worker_results(worker_files, max_retries=3):
+    """
+    Safely collect results from worker files with validation.
+    
+    Returns:
+        dict: {worker_id: data} for valid files
+        list: failed_worker_ids for recovery/retry
+    """
+    results = {}
+    failed_workers = []
+    
+    for worker_id, worker_file in enumerate(worker_files):
+        is_valid, error_msg = validate_h5_file(worker_file)
+        
+        if not is_valid:
+            logger.error(f"Worker {worker_id} file invalid: {error_msg}")
+            failed_workers.append(worker_id)
+            continue
+        
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # Read data
+                results[worker_id] = {key: h5_in[key][()] for key in h5_in.keys()}
+                logger.info(f"Successfully read worker {worker_id}")
+        except Exception as e:
+            logger.error(f"Failed to read worker {worker_id}: {e}")
+            failed_workers.append(worker_id)
+    
+    return results, failed_workers
+
+def main():
+    # ... your existing code ...
+    
+    # After process pool completes:
+    pool.close()
+    pool.join()
+    
+    # Validate and collect worker results
+    worker_files = [f"worker_{i}.h5" for i in range(num_workers)]
+    results, failed_workers = collect_worker_results(worker_files)
+    
+    if failed_workers:
+        logger.warning(f"Failed to read workers: {failed_workers}")
+        
+        # Option 1: Stop and alert user
+        if len(failed_workers) > len(worker_files) * 0.1:  # >10% failure
+            logger.critical(f"Too many failed workers ({len(failed_workers)}/{len(worker_files)}). Stopping.")
+            raise RuntimeError("Worker file validation failed. See logs for details.")
+        
+        # Option 2: Clean up corrupted files and log for manual recovery
+        for worker_id in failed_workers:
+            worker_file = worker_files[worker_id]
+            backup_file = f"{worker_file}.corrupted"
+            os.rename(worker_file, backup_file)
+            logger.info(f"Moved corrupted file to: {backup_file}")
+    
+    # Process valid results
+    for worker_id, data in results.items():
+        # ... process data ...
+        pass
+    
+    logger.info(f"Completed with {len(results)}/{len(worker_files)} valid workers")
+
+if __name__ == "__main__":
+    main()
+```
+
+## Additional Improvements
+
+### 1. **Worker-side validation** (in worker function):
+```python
+def worker_process(task_id, output_file):
+    try:
+        # ... do work ...
+        
+        # Write with temporary file first
+        temp_file = f"{output_file}.tmp"
+        with h5py.File(temp_file, 'w') as f:
+            f.create_dataset('results', data=results)
+        
+        # Verify before rename
+        is_valid, msg = validate_h5_file(temp_file)
+        if not is_valid:
+            logger.error(f"Worker {task_id} produced invalid file: {msg}")
+            os.remove(temp_file)
+            raise RuntimeError(f"Output validation failed: {msg}")
+        
+        # Atomic rename
+        os.rename(temp_file, output_file)
+        logger.info(f"Worker {task_id} completed successfully")
+        
+    except Exception as e:
+        logger.error(f"Worker {task_id} failed: {e}")
+        # Don't write incomplete file
+        raise
+```
+
+### 2. **Graceful timeout handling**:
+```python
+pool = multiprocessing.Pool(num_workers)
+try:
+    results = pool.map_async(worker_process, tasks)
+    results.get(timeout=86400)  # 24-hour timeout
+except multiprocessing.TimeoutError:
+    logger.error("Worker timeout - terminating pool")
+    pool.terminate()
+    pool.join()
+    raise
+```
+
+### 3. **Recovery checkpoint** (save progress):
+```python
+def save_checkpoint(results_dict, checkpoint_file="checkpoint.pkl"):
+    import pickle
+    with open(checkpoint_file, 'wb') as f:
+        pickle.dump(results_dict, f)
+
+# In main loop, periodically save valid results
+```
+
+## Recovery from Your Current State
+
+Since you have partial worker files:
+
+```bash
+# Check file sizes
+ls -lh worker_*.h5
+
+# Try to recover valid data from partial files
+python -c "
+import h5py
+for i in range(num_workers):
+    try:
+        with h5py.File(f'worker_{i}.h5', 'r') as f:
+            print(f'Worker {i}: OK ({len(f.keys())} keys)')
+    except Exception as e:
+        print(f'Worker {i}: CORRUPTED - {e}')
+"
+```
+
+The key is **fail fast with clear logging** rather than crashing unexpectedly.

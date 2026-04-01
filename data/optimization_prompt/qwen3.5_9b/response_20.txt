@@ -1,0 +1,97 @@
+### Diagnosis
+
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that **the file at `worker_file` is not a valid HDF5 file.**
+
+This typically happens for three reasons:
+1.  **Corrupted/Incomplete Write:** The script that created the file crashed or was killed (e.g., OOM, power loss, signal) *before* it finished writing the HDF5 header.
+2.  **Wrong File Extension/Type:** The file exists but is empty or a text file (e.g., `.h5` containing a log instead of data).
+3.  **Race Condition:** In a multiprocessing environment, another process might have overwritten the file with garbage data.
+
+**Why it killed the process:**
+You are correct to suspect the "joining" or aggregation phase. The script successfully finished optimizations (2999/3000), but when it attempted to **read** the output of the last seed (Seed 3000) to combine the results, it hit a file that didn't have the expected HDF5 header. Python's `h5py` library is strict; if the signature isn't there, it raises an `OSError` immediately, crashing the script before it has a chance to handle the error gracefully.
+
+---
+
+### Solution: Robust Error Handling & Cleanup
+
+To stop the process cleanly and recover what you can, you need to wrap the file reading in a `try-except` block. You must also clean up the corrupted file immediately so it doesn't clog the directory or confuse a future run.
+
+Here is how you should modify `precompute_farm_layouts.py` around **Line 448**:
+
+#### 1. The Code Patch
+
+```python
+import h5py
+import os
+import traceback
+import shutil
+
+# ... inside your main() function ...
+
+# Replace your current file opening logic with this:
+try:
+    # Optional: Pre-check if file is empty or wrong size before opening h5py
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file not found: {worker_file}")
+    
+    if os.path.getsize(worker_file) == 0:
+        raise ValueError(f"Worker file is empty: {worker_file}")
+
+    with h5py.File(worker_file, 'r') as h5_in:
+        # Your joining/aggregation logic goes here
+        # e.g., data = h5_in['/data'][:]
+        pass 
+
+except (OSError, ValueError, h5py.EmptyDatasetError) as e:
+    # Log the specific error
+    print(f"CRITICAL: Failed to load worker file {worker_file} for seed {current_seed}.")
+    print(f"Error: {e}")
+    print(f"Traceback: {traceback.format_exc()}")
+    
+    # Clean up the corrupted file to prevent confusion in next runs
+    if os.path.exists(worker_file):
+        os.remove(worker_file)
+        print(f"Removed corrupted file: {worker_file}")
+    
+    # Decide: Continue to next seed (skip this one) or Stop entirely?
+    # For reliability, skipping the bad seed is better than stopping the whole batch.
+    continue 
+
+except Exception as e:
+    # Catch anything else unexpected
+    print(f"Unexpected error processing {worker_file}: {e}")
+    raise
+```
+
+#### 2. Implementation Details
+
+*   **Validation:** Check `os.path.getsize(worker_file)` before calling `h5py`. If the file is 0 bytes, it was likely created but never flushed.
+*   **Cleanup:** `os.remove(worker_file)` ensures that if a worker crash leaves a "zombie" file, it gets deleted. This prevents your next run from trying to process a file with an unknown signature.
+*   **Resume Logic:** If you use `continue`, the script will try to process the next seed. If you want to stop immediately when a file is valid but the *content* fails, remove `continue`. However, for "reliability," skipping the corrupted seed is usually safer.
+
+---
+
+### How to Recover the Missing Data
+
+**Can you recover the specific data for the failed seed?**
+*   **No.** If the file signature is missing, the data inside is unreadable by `h5py`. You cannot "repair" an HDF5 file that has lost its header.
+*   **What you CAN save:** You will lose the result for that specific seed (e.g., Seed 3000).
+*   **Validation:** Ensure your previous runs (0-2999) are safe. The `try-except` block above ensures that if Seed 3000 fails, the script exits cleanly, leaving Seeds 0-2999 intact in the `worker_file` directory (assuming the previous file reads do not trigger the same error).
+
+### Preventing Future Crashes (The Root Cause)
+
+If this keeps happening on the last seed, the issue might be **resource exhaustion** (Memory or Disk Space).
+
+1.  **Check Disk Space:** Ensure `/work/users/juqu/ocdtuct_repo` has enough space. If the disk fills up during the write of the 3000th file, `h5py` will fail to write the final header, leaving you with a partial file.
+2.  **Check Memory:** If you are using multiprocessing, ensure the workers aren't consuming all RAM. If a worker crashes, it leaves a partial file.
+3.  **Atomic Writes:** If possible, ensure your script writes to a temporary file (e.g., `output.h5.tmp`) and renames it (`mv` command) only after optimization is 100% complete. This prevents reading a file while it is still being written.
+
+### Summary Checklist for Your Fix
+
+1.  [ ] Wrap `h5py.File` call in a `try...except OSError` block.
+2.  [ ] Add `os.path.getsize` check before opening.
+3.  [ ] Add `os.remove` logic to delete the bad file.
+4.  [ ] Use `continue` to move to the next seed (or `break` if the seed is critical).
+5.  [ ] Verify available disk space before running the full 50 seeds.
+
+By implementing this, if the 50th seed fails due to a bad file, your script will log the error, delete the bad file, report exactly which seed failed, and allow you to restart *just that specific seed* or continue, rather than crashing the entire operation.

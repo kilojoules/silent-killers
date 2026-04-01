@@ -1,0 +1,124 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic `h5py` error. It means that the script is trying to read an HDF5 file, but the file is either **empty (0 bytes)** or **corrupt** (it lacks the standard HDF5 header).
+
+**Here is exactly what happened:**
+1. Your script successfully dispatched 3000 optimization tasks to multiple workers.
+2. The log says `Completed 2999/3000 optimizations successfully`. This means **one** of the workers failed silently, crashed, ran out of memory, or was killed before it could properly write and close its temporary HDF5 file. 
+3. When the main process reached the "joining" phase (line 448), it looped through all 3000 temporary files to merge them.
+4. It hit the 1 corrupt/empty file, threw an unhandled `OSError`, and crashed the entire joining process.
+
+**The good news:** Because the crash happened *during the joining phase*, your 2999 successfully computed files are still sitting on your disk! You do not need to re-run the 9-hour process.
+
+---
+
+### Part 1: How to Recover Your Data Right Now
+
+Since you still have the temporary files, you can write a short standalone script to find the corrupted file, skip it, and join the remaining 2999 files. 
+
+Create a file called `recover_h5.py` in the same directory as your worker files:
+
+```python
+import h5py
+import glob
+import os
+
+# Update this path to wherever your temporary worker files are stored
+worker_files = glob.glob("path/to/temp/worker_files/*.h5")
+output_file = "recovered_farm_layouts.h5"
+
+valid_files = []
+bad_files = []
+
+print(f"Found {len(worker_files)} files. Checking for corruption...")
+
+# 1. Identify the bad files
+for file in worker_files:
+    if os.path.getsize(file) == 0:
+        bad_files.append((file, "0 bytes"))
+        continue
+    try:
+        with h5py.File(file, 'r') as f:
+            pass # Just try to open it
+        valid_files.append(file)
+    except OSError:
+        bad_files.append((file, "Corrupted HDF5 signature"))
+
+print(f"Found {len(valid_files)} valid files and {len(bad_files)} bad files.")
+if bad_files:
+    print("Bad files:")
+    for bf, reason in bad_files:
+        print(f" - {bf} ({reason})")
+
+# 2. Join the good files
+print(f"Joining {len(valid_files)} files into {output_file}...")
+with h5py.File(output_file, 'w') as h5_out:
+    for file in valid_files:
+        with h5py.File(file, 'r') as h5_in:
+            # COPY LOGIC HERE: 
+            # Replace this with the exact copy logic from line 449 of your original script.
+            # Usually it looks something like:
+            # for key in h5_in.keys():
+            #     h5_in.copy(key, h5_out)
+            pass 
+
+print("Recovery complete!")
+```
+
+---
+
+### Part 2: Modifying `precompute_farm_layouts.py` for the Future
+
+To ensure this doesn't kill your script in the future when you run your 50 seeds, you need to wrap the file-opening step in a `try...except` block. 
+
+Find **line 448** in `/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py`. It currently looks something like this:
+
+```python
+# Current vulnerable code
+for worker_file in worker_files:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # joining logic...
+```
+
+Change it to this robust version:
+
+```python
+import logging
+import os
+
+# Modified robust code
+successful_joins = 0
+failed_joins = 0
+
+for worker_file in worker_files:
+    # Check if file exists and has data
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file missing or empty: {worker_file}")
+        failed_joins += 1
+        # If you want to STOP completely on any error, uncomment the next line:
+        # raise RuntimeError(f"Aborting join: Invalid file {worker_file}")
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING JOINING LOGIC HERE ...
+            successful_joins += 1
+            
+    except OSError as e:
+        logging.error(f"Failed to open HDF5 file {worker_file}. It may be corrupted. Error: {e}")
+        failed_joins += 1
+        
+        # Option A: Stop the process cleanly if ANY file is invalid (As you requested)
+        logging.critical("Halting aggregation to prevent partial data corruption.")
+        raise RuntimeError(f"Corrupted worker file detected: {worker_file}") from e
+        
+        # Option B: Skip it and continue (if you prefer to salvage the rest)
+        # continue
+
+logging.info(f"Successfully joined {successful_joins} files. Failed: {failed_joins}")
+```
+
+### Why did that one worker fail?
+Given the repeated print statements at the end of your log (`130 possible points, 50 wt...`), it looks like one specific farm configuration got stuck in an edge case, triggered an internal error, or printed an unexpected sequence before crashing. 
+
+When you run the recovery script in Part 1, it will print the name of the bad file. If your file names include the `seed`, `farm`, and `type`, you will immediately know exactly which parameter combination caused the crash so you can debug that specific layout!

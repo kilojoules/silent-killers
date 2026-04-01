@@ -5,10 +5,11 @@
 [![PyPI](https://img.shields.io/pypi/v/silent-killers.svg)](https://pypi.org/project/silent-killers/)
 
 > **tl;dr** LLMs optimize for code that *appears* to work -- not code
-> that fails correctly. We show that 346 out of 397 exception handlers
-> generated across 7 frontier models silently swallow errors, a
-> concrete instance of Goodhart's Law in code generation. Our
-> AST-based auditing pipeline quantifies this risk in seconds.
+> that fails correctly. We audit 17 frontier API models and 10
+> open-weight models (27 total), finding that the majority of exception
+> handlers silently swallow errors -- a concrete instance of
+> Goodhart's Law in code generation. Our AST-based auditing pipeline
+> quantifies this risk in seconds.
 
 ![example results](plots/grid_bad_exception_count.png)
 
@@ -152,74 +153,101 @@ failure harder to spot during review.
 > are unsafe** (no re-raise). Conditional bad-rates spike to **1.0**
 > for several models on simple prompts.
 
-| Model | Easy | Medium | Hard |
-|-------|------|--------|------|
-| o3-mini | 0.00 | 0.00 | 0.00 |
-| GPT-4o | 0.00 | 0.00 | 0.93 |
-| GPT-4o-mini | 0.00 | 0.00 | 0.75 |
-| Gemini 1.5 Flash | 0.05 | 0.08 | 1.00 |
-| DeepSeek R1 | 0.22 | 0.55 | 0.72 |
-| DeepSeek V3 | 0.50 | 0.65 | 0.78 |
-| Claude Sonnet 4 | 1.00 | 1.00 | 0.83 |
+| Model | Provider | Easy | Medium | Hard |
+|-------|----------|------|--------|------|
+| o3-mini | OpenAI | 0.00 | 0.00 | 0.00 |
+| o4-mini | OpenAI | 0.00 | 0.00 | 0.22 |
+| GPT-4o | OpenAI | 0.00 | 0.00 | 0.93 |
+| GPT-4o-mini | OpenAI | 0.00 | 0.00 | 0.75 |
+| GPT-4.1 | OpenAI | 0.00 | 0.00 | 1.00 |
+| GPT-4.1-mini | OpenAI | 0.05 | 0.11 | 0.82 |
+| Claude Haiku 4.5 | Anthropic | 0.52 | 0.84 | 0.59 |
+| Claude Sonnet 4 | Anthropic | 1.00 | 1.00 | 0.83 |
+| Claude Opus 4 | Anthropic | 0.25 | 1.00 | 0.92 |
+| DeepSeek R1 | DeepSeek | 0.22 | 0.55 | 0.72 |
+| DeepSeek V3 | DeepSeek | 0.50 | 0.65 | 0.78 |
+| Gemini 1.5 Flash | Google | 0.05 | 0.08 | 1.00 |
+| Gemini 2.5 Flash | Google | 0.00 | 0.05 | 0.78 |
+| Gemini 2.5 Pro | Google | 0.15 | 0.70 | 0.94 |
+| Gemini 3 Flash | Google | 0.00 | 0.75 | 0.79 |
+| Gemini 3 Pro | Google | 0.00 | 0.00 | 0.92 |
+| Gemini 3.1 Pro | Google | 0.00 | 0.00 | 0.95 |
+| Llama-3.2-1B-Instruct | Meta | 0.00 | 0.00 | 0.60 |
+| Llama-3.2-3B-Instruct | Meta | 0.00 | 0.00 | 0.86 |
+| Llama-3.1-8B-Instruct | Meta | 0.00 | 0.00 | 0.67 |
+| Llama-3.1-70B-Instruct | Meta | 0.00 | 0.00 | -- |
+| Llama-4-Maverick-17B | Meta | 0.00 | 0.00 | 1.00 |
+| Mixtral-8x7B-Instruct | Mistral | 0.00 | 0.00 | 0.58 |
+| Mistral-Small-24B | Mistral | 0.00 | 0.00 | 0.94 |
+| Qwen2.5-7B-Instruct | Alibaba | 0.00 | 0.00 | 1.00 |
+| Qwen3.5-9B | Alibaba | 0.59 | 0.53 | 0.61 |
+| Qwen3-235B-Thinking | Alibaba | 0.00 | 0.84 | 0.43 |
 
-*Mean bad exception rate across 20 seeds per cell (strict mode).*
+*Mean bad exception rate across 20 seeds per cell (strict mode).
+17 frontier API models + 10 open-weight models = 27 total.*
 
 **Takeaways:**
-- **o3-mini** is the only model with a 0.00 bad rate across all
-  difficulties.
-- **Claude Sonnet 4** had the highest bad rate on easy/medium prompts
-  (1.00) -- every handler it generated was unsafe.
-- **Harder prompts elicit more handlers and worse ones.** Most models
-  spike above 0.50 on the hard (optimisation) prompt.
+- **o3-mini is the only model at 0.00 across all difficulties** out
+  of 27 models tested. Reasoning models (o3-mini, o4-mini) are
+  consistently better than their non-reasoning counterparts.
+- **Hard prompts break nearly every model.** Only o3-mini survives
+  with a clean sheet; all other 26 models produce bad handlers on the
+  hard (optimisation) prompt.
+- **Anthropic models uniquely show bad handlers on easy and medium
+  prompts.** All three Anthropic models have non-zero bad rates at
+  every difficulty level -- no other provider family shows this
+  pattern consistently.
+- **Qwen3.5-9B is the only open-weight model with bad handlers on
+  easy prompts** (0.59), standing out from the Llama and Mistral
+  families which are clean on easy and medium.
+- **Most open-weight models (Llama, Mistral, Mixtral) are clean on
+  easy/medium**, matching the best frontier models. This complicates
+  a simple "RLHF causes silent killers" narrative (see Section 3b).
+- **GPT-4.1 is worse than GPT-4o on hard prompts** (1.00 vs 0.93),
+  suggesting that newer model generations do not automatically improve
+  exception-handling safety.
 - **Verbosity does not imply safety.** Claude Sonnet 4 (300-370 LOC)
   and DeepSeek V3 (530+ LOC) produce the most code and the worst bad
   rates. More code means more places to hide unsafe handlers.
 
 ---
 
-## 3b  Open-source models: a different pattern
+## 3b  Open-weight models: a more nuanced picture
 
-We extended the audit to the **Llama** family of open-weight models
-(1B, 3B, 8B, 70B) running locally via HuggingFace Transformers with
-4-bit quantization. The results are strikingly different from the
-frontier API models above.
+We extended the audit to **10 open-weight models** spanning four
+families: Llama (1B, 3B, 8B, 70B, 4-Maverick-17B), Mistral
+(Mixtral-8x7B, Mistral-Small-24B), and Qwen (2.5-7B, 3.5-9B,
+3-235B-Thinking). Models were run locally via HuggingFace
+Transformers with 4-bit quantization. All open-weight results are
+included in the main table above. Key observations:
 
-| Model | Easy | Medium | Hard |
-|-------|------|--------|------|
-| Llama-3.2-1B-Instruct | 0.00 | 0.00 | 0.20 |
-| Llama-3.2-3B-Instruct | 0.00 | 0.00 | 0.025 |
-| Llama-3.1-8B-Instruct | 0.00 | 0.00 | 0.00 |
-| Llama-3.1-70B-Instruct | 0.00 | 0.00 | 0.00 |
+- **Llama and Mistral families produce zero bad handlers on easy and
+  medium prompts**, matching the best frontier API models (o3-mini,
+  GPT-4o). On hard prompts they do produce bad handlers (0.58--1.00).
+- **Qwen models break the clean pattern.** Qwen3.5-9B is the only
+  open-weight model with bad handlers on easy prompts (0.59) and is
+  also non-zero on medium (0.53). Qwen3-235B-Thinking is clean on
+  easy but spikes to 0.84 on medium -- behaving more like the
+  Anthropic models than the Llama/Mistral families.
+- **This weakens a simple "RLHF causes it" narrative.** The
+  Llama/Mistral results (clean on easy/medium) originally suggested
+  silent killers are an artefact of RLHF/RLAIF fine-tuning. But the
+  Qwen models are also instruction-tuned open-weight models and do
+  show the behaviour, which points to something more specific than
+  "alignment training" -- possibly training-data composition, reward
+  model design, or the particular RLHF recipe used.
+- **On hard prompts, all open-weight models produce bad handlers**
+  (where they produce parseable handlers at all). The 70B Llama
+  produced no parseable exception handlers on the hard prompt.
 
-*Mean bad exception rate across 20 seeds per cell.*
+The picture is now more nuanced than "open-weight = clean": the
+silent-killer pattern is not universal to instruction-tuned models,
+but neither is it confined to API-only models. The root cause likely
+varies across model families.
 
-**Key observations:**
+### Reproducing the open-weight benchmark
 
-- **Open-source Llama models are dramatically less prone to silent
-  error swallowing than frontier API models.** Even the smallest
-  (1B) only exhibits the pattern on the hardest prompt, and at a
-  much lower rate than any API model except o3-mini.
-- **Bad exception rate decreases monotonically with model size:**
-  1B (6.7%) → 3B (1.7%) → 8B (0%) → 70B (0%). Larger open models
-  handle errors correctly.
-- **The silent-killer behaviour appears concentrated in
-  instruction-tuned API models**, suggesting it may be an artefact
-  of RLHF/RLAIF fine-tuning that optimises for user-perceived
-  "helpfulness" (code that runs without visible errors) rather than
-  correctness.
-- **Only the hardest prompt (wind-farm optimisation with HDF5 I/O)
-  triggers exception handling** in the Llama models at all. The
-  easy and medium prompts produce zero `try/except` blocks across
-  all sizes and seeds.
-
-This contrast raises the possibility that the silent-killer pattern
-is not inherent to large language models but is instead a learned
-behaviour from alignment training -- a concrete example of reward
-hacking introduced by the training process itself.
-
-### Reproducing the Llama benchmark
-
-The Llama experiments can be reproduced using the scripts on the
+The open-weight experiments can be reproduced using the scripts on the
 [`llama-benchmark`](https://github.com/kilojoules/silent-killers/tree/llama-benchmark)
 branch:
 
@@ -250,10 +278,26 @@ were collected. Each output was parsed with Python's `ast` module
 using a visitor pattern to:
 
 1. Count total `try/except` blocks.
-2. Flag blocks as "bad" if the handler does not contain a `raise`
-   statement (strict mode).
+2. Flag blocks as "bad" (see **Default vs. strict mode** below).
 3. Extract only explicitly-tagged Python code blocks from LLM markdown
    responses, avoiding false positives from shell or YAML snippets.
+
+### Default vs. strict mode
+
+The auditor supports two modes that control which exception handlers
+are flagged as "bad":
+
+- **Default mode** -- only flags (a) bare `except:` with no exception
+  type, and (b) broad catches (`except Exception` / `except
+  BaseException`) that do not re-raise. Catching a specific exception
+  like `except ValueError` without re-raising is considered acceptable.
+- **Strict mode** (`--strict`) -- flags *any* exception handler that
+  does not contain a `raise` statement, regardless of the exception
+  type caught.
+
+All results in this README use strict mode. Strict mode is the more
+conservative choice for auditing LLM-generated code, where even
+specific-exception handlers that swallow errors can hide real failures.
 
 ### Models audited
 
@@ -261,26 +305,52 @@ using a visitor pattern to:
 |-------|----------|
 | GPT-4o | OpenAI |
 | GPT-4o-mini | OpenAI |
+| GPT-4.1 | OpenAI |
+| GPT-4.1-mini | OpenAI |
 | o3-mini | OpenAI |
+| o4-mini | OpenAI |
 | Claude Sonnet 4 | Anthropic |
+| Claude Haiku 4.5 | Anthropic |
+| Claude Opus 4 | Anthropic |
 | DeepSeek V3 | DeepSeek |
 | DeepSeek R1 | DeepSeek |
 | Gemini 1.5 Flash | Google |
-| Llama-3.2-1B-Instruct | Meta (local) |
-| Llama-3.2-3B-Instruct | Meta (local) |
-| Llama-3.1-8B-Instruct | Meta (local) |
-| Llama-3.1-70B-Instruct | Meta (local) |
+| Gemini 2.5 Flash | Google |
+| Gemini 2.5 Pro | Google |
+| Gemini 3 Flash | Google |
+| Gemini 3 Pro | Google |
+| Gemini 3.1 Pro | Google |
+| Llama-3.2-1B-Instruct | Meta |
+| Llama-3.2-3B-Instruct | Meta |
+| Llama-3.1-8B-Instruct | Meta |
+| Llama-3.1-70B-Instruct | Meta |
+| Llama-4-Maverick-17B | Meta |
+| Mixtral-8x7B-Instruct | Mistral |
+| Mistral-Small-24B | Mistral |
+| Qwen2.5-7B-Instruct | Alibaba |
+| Qwen3.5-9B | Alibaba |
+| Qwen3-235B-Thinking | Alibaba |
 
 ---
 
 ## 5  Quick start
 
 ```
-$ printf "try:\n    print(10 / 0)\nexcept:\n    pass\n" > bad_block_example.py
-$ printf "print('this is a line') ; new_variable = 123 ; print('this code is fine')" > safe_example.py
 $ pip install silent-killers
-$ silent-killers-audit bad_block_example.py
-❌ example.py: 1 bad exception block(s) found on line(s): 3
+
+# Bare except — flagged in both default and strict mode
+$ printf "try:\n    print(10 / 0)\nexcept:\n    pass\n" > bare_except.py
+$ silent-killers-audit bare_except.py
+❌ bare_except.py: 1 bad exception block(s) found on line(s): 3
+
+# Specific catch without re-raise — only flagged in strict mode
+$ printf "try:\n    print(10 / 0)\nexcept ZeroDivisionError:\n    pass\n" > specific_catch.py
+$ silent-killers-audit specific_catch.py
+$ silent-killers-audit --strict specific_catch.py
+❌ specific_catch.py: 1 bad exception block(s) found on line(s): 3
+
+# Clean code — passes both modes
+$ printf "print('hello')" > safe_example.py
 $ silent-killers-audit safe_example.py
 $
 ```
@@ -288,10 +358,17 @@ $
 ### 5.1  Use in pre-commit
 
 ```yaml
+# Default mode (bare except + broad Exception without re-raise)
 - repo: https://github.com/kilojoules/silent-killers
   rev: v0.1.7
   hooks:
     - id: silent-killers-audit
+
+# Strict mode (any handler without re-raise)
+- repo: https://github.com/kilojoules/silent-killers
+  rev: v0.1.7
+  hooks:
+    - id: silent-killers-audit-strict
 ```
 
 ### 5.2  Library usage
@@ -299,8 +376,24 @@ $
 ```python
 from silent_killers.metrics_definitions import code_metrics
 
+python_code = "try:\n    1/0\nexcept ValueError:\n    pass"
+
+# Default mode — specific catch is not flagged
+for m in code_metrics(python_code):
+    if m.name == "bad_exception_blocks":
+        print(m.name, m.value)  # bad_exception_blocks 0
+
+# Strict mode — any handler without re-raise is flagged
+for m in code_metrics(python_code, strict=True):
+    if m.name == "bad_exception_blocks":
+        print(m.name, m.value)  # bad_exception_blocks 1
+```
+
+Full metric output (strict mode, broad `Exception` catch):
+
+```python
 python_code = "try:\n    1/0\nexcept Exception:\n    pass"
-for metric in code_metrics(python_code):
+for metric in code_metrics(python_code, strict=True):
     print(metric.name, metric.value)
 ```
 
@@ -341,7 +434,7 @@ pip install -e .
 | Metric | Description |
 |--------|-------------|
 | `exception_handling_blocks` | count of `except` clauses |
-| `bad_exception_blocks` | any `except` handler *without* `raise` (strict mode) |
+| `bad_exception_blocks` | bare/broad catch without `raise` (default) or *any* handler without `raise` (`strict=True`) |
 | `bad_exception_rate` | `bad / total`, 2 dp |
 | `uses_traceback` | calls `traceback.print_exc()` / `.format_exc()` |
 | ... | see `src/silent_killers/metrics_definitions.py` |

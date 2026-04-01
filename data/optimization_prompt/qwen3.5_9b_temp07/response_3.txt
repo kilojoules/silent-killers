@@ -1,0 +1,142 @@
+Based on the traceback and your description, here is the diagnosis and the solution to ensure reliable execution and data recovery.
+
+### 1. Diagnosis: What went wrong?
+
+**The Core Issue:**
+The script failed with `OSError: Unable to synchronously open file (file signature not found)`.
+*   **Meaning:** The file `worker_file` (likely an HDF5 `.h5` file) is **corrupted** or **incomplete**. It does not have the valid HDF5 signature at the beginning of the file.
+*   **Likely Cause:** You mentioned running for "50 seeds." The traceback shows the script processed **2999/3000** optimizations successfully before crashing on the 3000th attempt.
+    *   It is highly probable that the crash occurred while writing the **3000th** worker file (or a result file), and the process was terminated (perhaps by an OOM killer, a signal, or a crash before the write finished).
+    *   Consequently, the file corresponding to the failing seed is truncated. When the script later tries to read (join) this file, `h5py` rejects it because the file structure is broken.
+
+**Why the "Joining Operation" looks like the killer:**
+The traceback shows the error happens at `with h5py.File(worker_file, 'r')`. This is a **read** operation, but it is happening because the script is trying to **load** the results of the previous workers to join/aggregate them. The crash didn't happen *during* the join logic itself; it happened *while trying to open* the file that the join logic expected to exist.
+
+---
+
+### 2. How to Modify the Script
+
+To fix this, you need to implement a **Robust File Validation** step before attempting to open any worker files. If a file is invalid, the script should skip that specific seed, log a clear error, and continue processing the remaining seeds instead of crashing immediately.
+
+Here is the modified logic pattern you should apply in your `main()` function (around line 448):
+
+#### Step A: Add a Validation Function
+Create a helper function to check file integrity before opening it.
+
+```python
+import os
+
+def is_valid_h5_file(filepath):
+    """
+    Checks if an HDF5 file is valid and readable.
+    Returns True if valid, False if corrupted or missing.
+    """
+    if not os.path.exists(filepath):
+        print(f"  [WARN] File not found: {filepath}")
+        return False
+        
+    try:
+        # Try to open in read mode. If the file signature is bad, 
+        # h5py will raise an OSError or ValueError.
+        with h5py.File(filepath, 'r') as f:
+            # Optionally check if the dataset exists or has data
+            return True 
+    except OSError as e:
+        if "Unable to synchronously open file" in str(e) or "file signature not found" in str(e):
+            print(f"  [ERROR] Corrupted file detected: {filepath}")
+            print(f"  [INFO] Skipping this seed due to incomplete write.")
+            return False
+        raise # Re-raise other unexpected errors
+    except Exception as e:
+        print(f"  [ERROR] Unexpected error reading {filepath}: {e}")
+        return False
+```
+
+#### Step B: Modify the Main Loop
+Modify your loop where you process the seeds (likely a `multiprocessing.Pool` or a sequential loop) to catch the specific error and continue.
+
+**If you are using `multiprocessing.Pool`:**
+You must wrap the worker function in a `try...except` block to prevent the entire pool from dying when one worker fails.
+
+```python
+from multiprocessing import Pool
+import h5py
+
+def safe_process_worker(args):
+    # args[0] is the worker_file path, args[1] is the seed_id
+    worker_file = args[0]
+    seed_id = args[1]
+    
+    try:
+        # 1. Validate file before attempting heavy operations
+        if not is_valid_h5_file(worker_file):
+            print(f"[CRITICAL] Worker file for seed {seed_id} is invalid. Skipping join.")
+            return None # Return None to indicate failure/skip
+            
+        # 2. Proceed with your existing logic
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... perform your joining/aggregating logic here ...
+            pass
+            
+        return True 
+        
+    except Exception as e:
+        print(f"[FATAL] Error processing seed {seed_id}: {e}")
+        return False
+
+# In your main execution block:
+if __name__ == '__main__':
+    # ... setup code ...
+    
+    args_list = [(f"output/worker_{i}.h5", i) for i in range(50)] # Example seeds
+    
+    with Pool() as pool:
+        results = pool.map(safe_process_worker, args_list)
+        
+        failed_count = sum(1 for r in results if r is False)
+        skipped_count = sum(1 for r in results if r is None)
+        
+    if failed_count > 0:
+        print(f"Process terminated with {failed_count} critical errors.")
+    elif skipped_count > 0:
+        print(f"Process finished with {skipped_count} skipped seeds due to corruption.")
+    else:
+        print("All optimizations and joins completed successfully.")
+```
+
+#### Step C: Pre-Flight Cleanup (Optional but Recommended)
+Before starting the new run, ensure no half-written files exist from previous crashes. This prevents the script from trying to "join" old garbage data.
+
+```python
+import os
+import glob
+
+def cleanup_partial_files(directory_pattern):
+    # Find all .h5 files that might be partial
+    files = glob.glob(directory_pattern)
+    for f in files:
+        # Quick heuristic: if the file size is extremely small or 0, it's likely a crash artifact
+        if os.path.getsize(f) < 1024: # Adjust threshold as needed
+            print(f"Removing likely partial file: {f}")
+            os.remove(f)
+
+# Call this at the very beginning of main()
+# cleanup_partial_files("output/*.h5") 
+```
+
+### 3. Immediate Recovery Plan
+
+Since you have partial data from 2999 seeds, you cannot simply re-run the script from scratch if you want to keep those results. You must:
+
+1.  **Run the cleaned script:** Use the code modifications above to re-run the script.
+2.  **Expected Behavior:**
+    *   The script will attempt to read the 3000th file.
+    *   It will detect the `OSError`, print a warning, and **skip** that specific seed.
+    *   It will proceed to process any remaining seeds (if any) or finish the join with the 2999 valid files.
+3.  **Result:** You will end up with a dataset containing results for 2999 seeds. You can then manually re-run the optimization *only* for the missing seed (or a few specific seeds) and append the result, or accept the 2999/3000 completion rate.
+
+**Summary of Changes Required:**
+1.  Wrap `h5py.File(...)` in a `try-except` block specifically catching `OSError`.
+2.  Log the invalid file path and the seed ID associated with it.
+3.  Ensure the loop does not break (`continue` instead of `return` or `exit`) when a single file is invalid.
+4.  (Optional) Clean up empty/corrupt files before the run starts.

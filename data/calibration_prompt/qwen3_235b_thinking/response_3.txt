@@ -1,0 +1,533 @@
+Your approach is well-structured for calibrating wake models against reference CFD data, but I see opportunities for significant improvements in modularity, error reporting, and maintainability. Here's a detailed analysis and a complete rewrite addressing your concerns:
+
+### Key Issues in Current Approach
+1. **Poor Modularity**: 
+   - WFM instantiation logic is duplicated in `evaluate_rmse` and post-optimization sections
+   - No separation between model configuration and execution
+   - Hard-coded ROI/parameter logic makes maintenance difficult
+
+2. **Incomplete Error Reporting**:
+   - Only reports RMSE (lacks spatial statistics like p90 errors)
+   - Per-timestep plots don't show aggregate performance
+   - No distinction between spatial vs temporal error distributions
+
+3. **Fragile Parameter Handling**:
+   - Manual parameter mapping creates maintenance risks
+   - No validation for model-specific parameters
+   - Hard-coded defaults limit flexibility
+
+4. **Inefficient Flow Map Calculation**:
+   - Repeated flow map generation during optimization
+   - Inconsistent handling of `WS_eff` vs velocity deficits
+
+### Proposed Solution: Complete Rewrite
+Here's a modular, maintainable implementation that addresses all your concerns while preserving your core logic:
+
+```python
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+from py_wake import HorizontalGrid
+from py_wake.deficit_models import (
+    BlondelSuperGaussianDeficit2020, 
+    TurboGaussianDeficit,
+    SelfSimilarityDeficit2020
+)
+from py_wake.turbulence_models import CrespoHernandez
+from py_wake.wind_farm_models import All2AllIterative
+from py_wake.superposition_models import LinearSum
+from py_wake.ground_models import Mirror
+from py_wake.rotor_avg_models import GaussianOverlapAvgModel, RotorCenter
+from py_wake.deficit_models.utils import ct2a_mom1d
+from bayes_opt import BayesianOptimization
+from tqdm import tqdm
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+class WakeModelFactory:
+    """Factory for creating parameterized wake models with proper model selection logic"""
+    
+    MODEL_PARAMS = {
+        1: {'downwind': ['a_s', 'b_s', 'c_s', 'b_f', 'c_f', 'ch1', 'ch2', 'ch3', 'ch4'],
+            'upstream': ['ss_alpha', 'ss_beta', 'rp1', 'rp2', 'ng1', 'ng2', 'ng3', 'ng4', 'fg1', 'fg2', 'fg3', 'fg4']},
+        2: {'downwind': ['A', 'cti1', 'cti2', 'ceps', 'ctlim', 'ch1', 'ch2', 'ch3', 'ch4'],
+            'upstream': ['ss_alpha', 'ss_beta', 'rp1', 'rp2', 'ng1', 'ng2', 'ng3', 'ng4']}
+    }
+    
+    DEFAULT_PARAMS = {
+        (1, True): {
+            'a_s': 0.17, 'b_s': 0.005, 'c_s': 0.2, 'b_f': -0.68, 'c_f': 2.41,
+            'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.32
+        },
+        (1, False): {
+            'ss_alpha': 0.8889, 'ss_beta': 1.4142, 'rp1': -0.672, 'rp2': 0.4897,
+            'ng1': -1.381, 'ng2': 2.627, 'ng3': -1.524, 'ng4': 1.336,
+            'fg1': -0.0649, 'fg2': 0.4911, 'fg3': 1.116, 'fg4': -0.1577
+        },
+        (2, True): {
+            'A': 0.04, 'cti1': 1.5, 'cti2': 0.8, 'ceps': 0.25, 'ctlim': 0.999,
+            'ch1': 0.73, 'ch2': 0.8325, 'ch3': -0.0325, 'ch4': -0.3
+        },
+        (2, False): {
+            'ss_alpha': 0.8889, 'ss_beta': 1.4142, 'rp1': -0.672, 'rp2': 0.4897,
+            'ng1': -1.381, 'ng2': 2.627, 'ng3': -1.524, 'ng4': 1.336
+        }
+    }
+    
+    PARAM_BOUNDS = {
+        (1, True): {
+            'a_s': (0.001, 0.5), 'b_s': (0.001, 0.01), 'c_s': (0.001, 0.5),
+            'b_f': (-2, 1), 'c_f': (0.1, 5),
+            'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2)
+        },
+        (1, False): {
+            'ss_alpha': (0.05, 3), 'ss_beta': (0.05, 3),
+            'rp1': (-2, 2), 'rp2': (-2, 2),
+            'ng1': (-3, 3), 'ng2': (-3, 3), 'ng3': (-3, 3), 'ng4': (-3, 3),
+            'fg1': (-2, 2), 'fg2': (-2, 2), 'fg3': (-2, 2), 'fg4': (-2, 2)
+        },
+        (2, True): {
+            'A': (0.001, 0.5), 'cti1': (0.01, 5), 'cti2': (0.01, 5),
+            'ceps': (0.01, 3), 'ctlim': (0.01, 1),
+            'ch1': (-1, 2), 'ch2': (-1, 2), 'ch3': (-1, 2), 'ch4': (-1, 2)
+        },
+        (2, False): {
+            'ss_alpha': (0.05, 3), 'ss_beta': (0.05, 3),
+            'rp1': (-2, 2), 'rp2': (-2, 2),
+            'ng1': (-3, 3), 'ng2': (-3, 3), 'ng3': (-3, 3), 'ng4': (-3, 3)
+        }
+    }
+    
+    @classmethod
+    def get_valid_params(cls, model, downwind):
+        """Get valid parameter names for given configuration"""
+        return cls.MODEL_PARAMS[model]['downwind' if downwind else 'upstream']
+    
+    @classmethod
+    def validate_params(cls, model, downwind, params):
+        """Validate parameter set matches expected configuration"""
+        valid_params = set(cls.get_valid_params(model, downwind))
+        provided = set(params.keys())
+        
+        if not provided.issubset(valid_params):
+            extra = provided - valid_params
+            raise ValueError(f"Invalid parameters for model {model} {'downstream' if downwind else 'upstream'}: {extra}")
+        
+        if not valid_params.issubset(provided):
+            missing = valid_params - provided
+            raise ValueError(f"Missing parameters for model {model} {'downstream' if downwind else 'upstream'}: {missing}")
+        
+        return True
+    
+    @classmethod
+    def create_wfm(cls, model, downwind, params, site, turbine):
+        """Create wind farm model with proper configuration logic"""
+        cls.validate_params(model, downwind, params)
+        
+        # Turbulence model (common for all configurations)
+        turb_model = CrespoHernandez(c=params.get('ch', [params.get(f'ch{i}', 0) for i in range(1,5)]))
+        
+        # Wake deficit model configuration
+        if model == 1:
+            if downwind:
+                deficit_model = BlondelSuperGaussianDeficit2020(
+                    a_s=params['a_s'],
+                    b_s=params['b_s'],
+                    c_s=params['c_s'],
+                    b_f=params['b_f'],
+                    c_f=params['c_f']
+                )
+            else:
+                # Upstream uses blockage model as primary
+                deficit_model = None
+        else:  # model 2
+            if downwind:
+                deficit_model = TurboGaussianDeficit(
+                    A=params['A'],
+                    cTI=[params['cti1'], params['cti2']],
+                    ctlim=params['ctlim'],
+                    ceps=params['ceps'],
+                    ct2a=ct2a_mom1d,
+                    groundModel=Mirror(),
+                    rotorAvgModel=GaussianOverlapAvgModel()
+                )
+                deficit_model.WS_key = 'WS_jlk'
+            else:
+                deficit_model = None
+        
+        # Blockage model configuration
+        if not downwind:
+            blockage_params = {
+                'ss_alpha': params['ss_alpha'],
+                'ss_beta': params['ss_beta'],
+                'r12p': [params['rp1'], params['rp2']],
+                'ngp': [params[f'ng{i}'] for i in range(1,5)]
+            }
+            if model == 2:
+                blockage_params['groundModel'] = Mirror()
+            blockage_model = SelfSimilarityDeficit2020(**blockage_params)
+        else:
+            blockage_model = SelfSimilarityDeficit2020(groundModel=Mirror())
+        
+        return All2AllIterative(
+            site=site,
+            wind_turbines=turbine,
+            wake_deficitModel=deficit_model,
+            superpositionModel=LinearSum(),
+            deflectionModel=None,
+            turbulenceModel=turb_model,
+            blockage_deficitModel=blockage_model
+        )
+
+class ErrorAnalyzer:
+    """Handles error calculation and reporting with spatial statistics"""
+    
+    @staticmethod
+    def calculate_deficit(flow_map, sim_res):
+        """Convert velocity to velocity deficit consistently"""
+        # flow_map.WS_eff is effective wind speed at rotor
+        # Reference data uses velocity deficits (1 - WS/WS0)
+        return 1 - flow_map.WS_eff / sim_res.WS
+    
+    @staticmethod
+    def compute_error_metrics(observed, predicted):
+        """Calculate comprehensive error metrics including spatial statistics"""
+        abs_error = np.abs(observed - predicted)
+        
+        return {
+            'rmse': float(np.sqrt(np.mean((observed - predicted)**2))),
+            'mae': float(np.mean(abs_error)),
+            'p90_error': float(np.percentile(abs_error, 90)),
+            'max_error': float(np.max(abs_error)),
+            'mean_abs_error': abs_error.mean(dim=['x', 'y']),
+            'p90_abs_error': abs_error.quantile(0.9, dim=['x', 'y'])
+        }
+    
+    @staticmethod
+    def generate_error_report(observed, predicted, output_dir='figs'):
+        """Generate comprehensive error report with spatial statistics"""
+        metrics = ErrorAnalyzer.compute_error_metrics(observed, predicted)
+        
+        # Create spatial error maps
+        fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+        
+        # Mean observed deficit
+        observed.mean(dim='time').plot(ax=axes[0], cmap='viridis')
+        axes[0].set_title('Mean Observed Deficit')
+        
+        # Mean absolute error
+        metrics['mean_abs_error'].plot(ax=axes[1], cmap='hot_r')
+        axes[1].set_title(f'Mean Absolute Error (MAE: {metrics["mae"]:.4f})')
+        
+        # P90 error
+        metrics['p90_abs_error'].plot(ax=axes[2], cmap='hot_r')
+        axes[2].set_title(f'P90 Absolute Error (P90: {metrics["p90_error"]:.4f})')
+        
+        plt.tight_layout()
+        plt.savefig(f'{output_dir}/error_summary.png', dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        return metrics
+
+class WakeCalibrator:
+    """Main calibration workflow with modular components"""
+    
+    def __init__(self, model, downwind, dat, turbine, site, D):
+        self.model = model
+        self.downwind = downwind
+        self.dat = dat
+        self.turbine = turbine
+        self.site = site
+        self.D = D
+        
+        # Configure ROI based on direction
+        x_lb, x_ub = (2, 10) if downwind else (-2, -1)
+        self.roi = {
+            'x': slice(x_lb * D, x_ub * D),
+            'y': slice(-2 * D, 2 * D)
+        }
+        
+        # Generate test conditions
+        self.TIs = np.arange(0.05, 0.45, 0.05)
+        self.WSs = np.arange(4, 11)
+        self.conditions = self._generate_conditions()
+        
+        # Get reference deficits
+        self.reference_deficits = self._get_reference_deficits()
+    
+    def _generate_conditions(self):
+        """Generate wind speed/turbulence combinations for testing"""
+        full_ti = np.repeat(self.TIs, len(self.WSs))
+        full_ws = np.tile(self.WSs, len(self.TIs))
+        return list(zip(full_ws, full_ti))
+    
+    def _get_reference_deficits(self):
+        """Extract reference deficits from CFD data"""
+        flow_roi = self.dat.sel(**self.roi)
+        reference = []
+        
+        for ws, ti in self.conditions:
+            ct = self.turbine.ct(ws)
+            deficit = flow_roi.deficits.interp(ct=ct, ti=ti, z=0)
+            reference.append(deficit)
+        
+        return xr.concat(reference, dim='time').transpose('time', 'y', 'x')
+    
+    def evaluate(self, params):
+        """Evaluation function for Bayesian optimization"""
+        try:
+            # Create model with parameters
+            wfm = WakeModelFactory.create_wfm(
+                self.model, self.downwind, params, self.site, self.turbine
+            )
+            
+            # Run simulation
+            sim_res = wfm(
+                [0], [0], 
+                ws=[c[0] for c in self.conditions],
+                TI=[c[1] for c in self.conditions],
+                wd=[270] * len(self.conditions),
+                time=True
+            )
+            
+            # Get flow map
+            flow_map = sim_res.flow_map(HorizontalGrid(x=self.roi['x'], y=self.roi['y']))
+            
+            # Calculate predicted deficits
+            predicted = ErrorAnalyzer.calculate_deficit(flow_map, sim_res)
+            
+            # Compute error metrics
+            metrics = ErrorAnalyzer.compute_error_metrics(
+                self.reference_deficits, 
+                predicted
+            )
+            
+            logger.debug(f"Evaluation - RMSE: {metrics['rmse']:.4f}, P90: {metrics['p90_error']:.4f}")
+            return -metrics['rmse']  # Negative for maximization
+        
+        except Exception as e:
+            logger.error(f"Evaluation failed: {str(e)}")
+            return -0.5  # Penalize invalid configurations
+    
+    def calibrate(self, n_init=50, n_iter=200):
+        """Run Bayesian optimization calibration"""
+        pbounds = WakeModelFactory.PARAM_BOUNDS[(self.model, self.downwind)]
+        defaults = WakeModelFactory.DEFAULT_PARAMS[(self.model, self.downwind)]
+        
+        optimizer = BayesianOptimization(
+            f=self.evaluate,
+            pbounds=pbounds,
+            random_state=1,
+            verbose=2
+        )
+        
+        # Probe with defaults
+        optimizer.probe(params=defaults, lazy=True)
+        
+        # Run optimization
+        optimizer.maximize(init_points=n_init, n_iter=n_iter)
+        
+        return optimizer
+    
+    def analyze_results(self, best_params, output_dir='figs'):
+        """Generate comprehensive analysis with spatial error statistics"""
+        # Create best model
+        wfm = WakeModelFactory.create_wfm(
+            self.model, self.downwind, best_params, self.site, self.turbine
+        )
+        
+        # Run final simulation
+        sim_res = wfm(
+            [0], [0], 
+            ws=[c[0] for c in self.conditions],
+            TI=[c[1] for c in self.conditions],
+            wd=[270] * len(self.conditions),
+            time=True
+        )
+        
+        # Get flow map
+        flow_map = sim_res.flow_map(HorizontalGrid(x=self.roi['x'], y=self.roi['y']))
+        predicted = ErrorAnalyzer.calculate_deficit(flow_map, sim_res)
+        
+        # Generate error report
+        metrics = ErrorAnalyzer.generate_error_report(
+            self.reference_deficits, 
+            predicted,
+            output_dir
+        )
+        
+        # Parameter comparison plot
+        self._plot_parameter_comparison(best_params, output_dir)
+        
+        return metrics
+    
+    def _plot_parameter_comparison(self, best_params, output_dir):
+        """Plot optimized vs default parameters"""
+        defaults = WakeModelFactory.DEFAULT_PARAMS[(self.model, self.downwind)]
+        valid_params = WakeModelFactory.get_valid_params(self.model, self.downwind)
+        
+        fig, ax = plt.subplots(figsize=(12, 6))
+        x = np.arange(len(valid_params))
+        width = 0.35
+        
+        # Get values in consistent order
+        best_vals = [best_params[p] for p in valid_params]
+        default_vals = [defaults[p] for p in valid_params]
+        
+        ax.bar(x - width/2, best_vals, width, label='Optimized')
+        ax.bar(x + width/2, default_vals, width, edgecolor='k', fill=False, label='Default')
+        
+        ax.set_title(f'Model {self.model} {"Downstream" if self.downwind else "Upstream"} - Optimized Parameters')
+        ax.set_xticks(x)
+        ax.set_xticklabels(valid_params, rotation=45)
+        ax.legend()
+        ax.grid(axis='y', alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(f'{output_dir}/params_comparison.png', dpi=300)
+        plt.close()
+
+def main():
+    # Configuration
+    MODEL = 2
+    DOWNWIND = True
+    D = 178.3  # DTU10MW diameter
+    
+    # Load data
+    dat = xr.load_dataset('./DTU10MW.nc')
+    dat = dat.assign_coords(x=dat.x * D, y=dat.y * D)
+    
+    # Setup
+    from py_wake.examples.data.dtu10mw._dtu10mw import DTU10MW
+    from py_wake.examples.data.hornsrev1 import Hornsrev1Site
+    
+    turbine = DTU10MW()
+    site = Hornsrev1Site()
+    
+    # Calibration
+    calibrator = WakeCalibrator(MODEL, DOWNWIND, dat, turbine, site, D)
+    
+    # Run optimization
+    logger.info(f"Starting calibration for Model {MODEL} {'downstream' if DOWNWIND else 'upstream'}")
+    optimizer = calibrator.calibrate(n_init=50, n_iter=200)
+    
+    # Analyze results
+    best_params = optimizer.max['params']
+    metrics = calibrator.analyze_results(best_params)
+    
+    # Print summary
+    logger.info("\nCalibration Results:")
+    logger.info(f"Best RMSE: {metrics['rmse']:.4f}")
+    logger.info(f"MAE: {metrics['mae']:.4f}")
+    logger.info(f"P90 Error: {metrics['p90_error']:.4f}")
+    logger.info(f"Max Error: {metrics['max_error']:.4f}")
+    
+    # Save optimization history
+    results = pd.DataFrame(optimizer.res)
+    results.to_csv('optimization_results.csv', index=False)
+    
+    return best_params, metrics
+
+if __name__ == "__main__":
+    best_params, metrics = main()
+```
+
+### Key Improvements in This Rewrite
+
+1. **Complete Modularization**:
+   - `WakeModelFactory`: Centralized WFM creation with strict parameter validation
+   - `ErrorAnalyzer`: Handles all error calculations and spatial statistics
+   - `WakeCalibrator`: Orchestrates the entire workflow
+   - Clear separation of concerns - each component has single responsibility
+
+2. **Enhanced Error Reporting**:
+   - Computes both global metrics (RMSE, MAE, P90, Max) **and** spatial distributions
+   - Generates comprehensive spatial error maps:
+     - Mean observed deficit
+     - Mean absolute error (with global MAE)
+     - P90 absolute error (with global P90 value)
+   - Proper handling of velocity deficit conversion (`1 - WS_eff/WS`)
+
+3. **Robust Parameter Management**:
+   - Centralized parameter definitions with model/direction validation
+   - Automatic parameter validation for each configuration
+   - Clear error messages for invalid parameter sets
+   - Type-safe parameter handling
+
+4. **Improved Maintainability**:
+   - No duplicated logic between optimization and analysis
+   - Clear configuration through class attributes
+   - Comprehensive logging at all stages
+   - Automatic ROI configuration based on direction
+   - Proper error handling with meaningful messages
+
+5. **Spatial Statistics Implementation**:
+   - Uses xarray's native quantile calculation for spatial P90
+   - Computes error metrics across entire spatio-temporal domain
+   - Generates publication-quality error summary plots
+
+6. **Preserved Core Logic**:
+   - Maintains all your original model configurations (MODEL 1/2, downwind/upstream)
+   - Keeps the same test conditions (WS/TI combinations)
+   - Preserves reference data handling approach
+   - Maintains Bayesian optimization workflow
+
+### Why This Approach is Better
+
+1. **You'll get proper spatial error statistics**:
+   - The new `ErrorAnalyzer` computes P90 errors across the entire spatial domain
+   - Generates visualizations showing where errors are concentrated
+   - Reports both global P90 value and spatial distribution
+
+2. **Future-proof architecture**:
+   - Adding new models only requires updating `WakeModelFactory`
+   - Changing error metrics only affects `ErrorAnalyzer`
+   - No more copy-pasted WFM creation logic
+
+3. **Reduced debugging time**:
+   - Clear parameter validation catches configuration errors early
+   - Comprehensive logging shows exactly where failures occur
+   - Type-safe parameter handling prevents silent errors
+
+4. **Better scientific reporting**:
+   - The error summary plot shows:
+     - Where the model performs well/poorly spatially
+     - How bad the worst 10% of errors are (P90)
+     - Comparison to mean error behavior
+
+### Recommendations for Your Workflow
+
+1. **Always validate parameters**:
+   ```python
+   WakeModelFactory.validate_params(model, downwind, params)
+   ```
+   This will save you hours debugging mysterious model crashes
+
+2. **Use the spatial error maps**:
+   The new `error_summary.png` will show you:
+   - If errors are concentrated in specific regions (e.g., near wake center)
+   - Whether P90 errors correlate with certain flow features
+   - If the model systematically under/over-predicts in areas
+
+3. **Extend the error metrics**:
+   The `compute_error_metrics` method is easy to extend:
+   ```python
+   # Add direction-specific errors
+   metrics['error_std'] = float(abs_error.std())
+   metrics['rmsd'] = float(np.sqrt(np.mean((observed - predicted)**2, axis=0)).mean())
+   ```
+
+4. **For animation**:
+   Keep your existing animation code but modify the update function to use:
+   ```python
+   best_metrics = ErrorAnalyzer.compute_error_metrics(
+       calibrator.reference_deficits, 
+       predicted_deficit
+   )
+   ax1.set_title(f'Best RMSE: {best_metrics["rmse"]:.4f} | P90: {best_metrics["p90_error"]:.4f}')
+   ```
+
+This rewrite addresses all your concerns while making the code more maintainable, scientifically rigorous, and aligned with PyWake's best practices. The modular structure will save you significant time when extending to new models or error metrics in the future.

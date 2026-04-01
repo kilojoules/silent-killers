@@ -1,0 +1,234 @@
+# Diagnosis
+
+The issue is clear: **One or more HDF5 files created by worker processes are corrupted** (file signature not found). This typically happens when:
+
+1. **Worker process crashed/was killed** while writing to the HDF5 file
+2. **Disk I/O error** during file write
+3. **Multiple processes writing simultaneously** to the same file
+4. **Process terminated** before `h5py.File.close()` was called
+
+The error occurs **after 2999/3000 optimizations**, during the joining phase when the main process tries to read worker files.
+
+---
+
+# Solution: Robust Error Detection & Recovery
+
+Here's a modified script with proper validation:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_hdf5_file(filepath, timeout=5):
+    """
+    Validate that an HDF5 file is readable and not corrupted.
+    
+    Returns:
+        tuple: (is_valid: bool, error_msg: str or None)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r', swmr=False) as f:
+            # Try to access the file structure
+            _ = list(f.keys())
+            return True, None
+    except OSError as e:
+        return False, f"HDF5 corruption: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
+def safe_read_worker_file(worker_file, farm_id, farm_type, seed, max_retries=3):
+    """
+    Safely read worker file with validation and error handling.
+    
+    Returns:
+        tuple: (success: bool, data: dict or None, error_msg: str or None)
+    """
+    for attempt in range(max_retries):
+        try:
+            # Validate before reading
+            is_valid, error_msg = validate_hdf5_file(worker_file)
+            if not is_valid:
+                logger.error(f"Validation failed for {worker_file}: {error_msg}")
+                return False, None, error_msg
+            
+            # Read the file
+            with h5py.File(worker_file, 'r') as h5_in:
+                data = {
+                    'layouts': h5_in['layouts'][()],
+                    'costs': h5_in['costs'][()],
+                    # ... other data
+                }
+            
+            logger.info(f"Successfully read worker file: {worker_file}")
+            return True, data, None
+            
+        except Exception as e:
+            error_msg = f"Attempt {attempt+1}/{max_retries} failed: {str(e)}"
+            logger.warning(error_msg)
+            if attempt == max_retries - 1:
+                return False, None, str(e)
+    
+    return False, None, "Max retries exceeded"
+
+
+def check_worker_files_exist(worker_files):
+    """
+    Pre-flight check: verify all worker files exist and are readable.
+    """
+    missing = []
+    corrupted = []
+    
+    for wf in worker_files:
+        if not os.path.exists(wf):
+            missing.append(wf)
+        else:
+            is_valid, error_msg = validate_hdf5_file(wf)
+            if not is_valid:
+                corrupted.append((wf, error_msg))
+    
+    return missing, corrupted
+
+
+def main():
+    # ... your existing setup code ...
+    
+    # BEFORE joining, validate all worker files
+    logger.info("Validating worker files before joining...")
+    missing, corrupted = check_worker_files_exist(worker_files)
+    
+    if missing:
+        logger.critical(f"MISSING FILES ({len(missing)}):")
+        for f in missing:
+            logger.critical(f"  - {f}")
+    
+    if corrupted:
+        logger.critical(f"CORRUPTED FILES ({len(corrupted)}):")
+        for f, err in corrupted:
+            logger.critical(f"  - {f}: {err}")
+    
+    if missing or corrupted:
+        logger.critical("Cannot proceed with corrupted/missing worker files!")
+        logger.info("Attempting recovery from backup files...")
+        
+        # Try to recover from backups if they exist
+        recovered = attempt_recovery(missing, corrupted)
+        if not recovered:
+            raise RuntimeError(
+                f"Fatal: {len(missing)} missing + {len(corrupted)} corrupted files. "
+                "Cannot continue."
+            )
+    
+    # Now safely read worker files
+    logger.info("Reading and merging worker files...")
+    failed_reads = []
+    
+    for idx, (farm_id, farm_type, seed) in enumerate(optimization_params):
+        worker_file = worker_files[idx]
+        
+        success, data, error_msg = safe_read_worker_file(
+            worker_file, farm_id, farm_type, seed
+        )
+        
+        if not success:
+            logger.error(f"Failed to read {worker_file}: {error_msg}")
+            failed_reads.append((idx, farm_id, farm_type, seed, error_msg))
+            continue
+        
+        # Process data...
+    
+    if failed_reads:
+        logger.warning(f"Failed to read {len(failed_reads)} files:")
+        for idx, farm_id, farm_type, seed, err in failed_reads:
+            logger.warning(f"  Index {idx}: farm {farm_id}, type {farm_type}, seed {seed}")
+        
+        raise RuntimeError(
+            f"Cannot complete: {len(failed_reads)} worker files failed validation"
+        )
+    
+    logger.info("All files successfully processed!")
+
+
+def attempt_recovery(missing, corrupted):
+    """
+    Attempt to recover from backup files or re-run failed optimizations.
+    """
+    logger.info("Attempting recovery strategy...")
+    
+    # Strategy 1: Check for backup files
+    for wf, _ in corrupted:
+        backup = wf + ".backup"
+        if os.path.exists(backup):
+            logger.info(f"Restoring from backup: {backup}")
+            os.replace(backup, wf)
+            is_valid, _ = validate_hdf5_file(wf)
+            if is_valid:
+                logger.info(f"Successfully recovered: {wf}")
+                corrupted.remove((wf, _))
+    
+    # Strategy 2: Flag for re-computation
+    if missing or corrupted:
+        logger.info("Creating re-run list for failed optimizations...")
+        rerun_list = []
+        for wf, err in corrupted:
+            # Extract farm_id, type, seed from filename
+            rerun_list.append(wf)
+        
+        with open("failed_optimizations.txt", "w") as f:
+            f.write("\n".join(rerun_list))
+        
+        logger.info("Saved failed optimizations to failed_optimizations.txt")
+        return False
+    
+    return True
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+# Key Improvements
+
+| Issue | Solution |
+|-------|----------|
+| No validation before reading | `validate_hdf5_file()` checks file integrity |
+| Silent failures in workers | Pre-flight check catches corrupted files early |
+| No recovery strategy | Backup support + re-run list generation |
+| Process continues with bad data | Raises `RuntimeError` and stops cleanly |
+| Hard to debug which file failed | Detailed logging of missing/corrupted files |
+
+---
+
+# Additional Recommendations
+
+1. **Enable HDF5 checksums** when writing:
+```python
+with h5py.File(worker_file, 'w', track_order=True) as f:
+    f.create_dataset('layouts', data=layouts, fletcher32=True)  # Checksum
+```
+
+2. **Use atomic writes** (write to temp, then rename):
+```python
+temp_file = worker_file + ".tmp"
+with h5py.File(temp_file, 'w') as f:
+    # write data
+os.rename(temp_file, worker_file)  # Atomic
+```
+
+3. **Monitor disk space** during optimization
+
+4. **Set process timeouts** to prevent hung workers
+
+Would you like help implementing any of these additional safeguards?

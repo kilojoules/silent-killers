@@ -1,0 +1,105 @@
+### Diagnosis: What Happened?
+
+You are exactly right: **the joining operation is what killed the script, not the optimization itself.** 
+
+Here is the breakdown of the evidence:
+1. **`Completed 2999/3000 optimizations successfully`**: This is the smoking gun. Exactly *one* out of your 3000 tasks failed or was terminated abruptly.
+2. **The repeated print statements**: Right before the crash, a worker spammed `130 possible points... 80(62%) unused points` 16 times. This indicates a specific seed/farm combination hit a weird edge case, got stuck in a loop, or errored out.
+3. **`OSError: Unable to synchronously open file (file signature not found)`**: Because that one worker failed or was killed (perhaps due to an Out-Of-Memory error or a timeout), it created an output HDF5 file on the disk, but never properly initialized or closed it. The file is likely 0 bytes, or contains corrupted binary data. When `h5py` tries to open it during the merging phase, it cannot find the HDF5 header (the "signature"), and throws a fatal error.
+
+---
+
+### Step 1: Recovering Your Data (Don't rerun those 9.5 hours!)
+
+**Good news:** The 2999 successful files are sitting safely on your disk! You do not need to rerun the optimization. 
+
+You just need to find the corrupted file, move it out of the folder, and run a script to merge the remaining 2999 files.
+
+Run this quick standalone Python script in the directory containing your worker files to identify and isolate the bad file(s):
+
+```python
+import os
+import h5py
+import glob
+
+# Change this to match your worker file naming pattern
+worker_files = glob.glob("worker_*.h5") # e.g., "worker_output_*.h5"
+
+bad_files = []
+for f in worker_files:
+    # h5py.is_hdf5 safely checks the file signature without crashing
+    if not os.path.exists(f) or os.path.getsize(f) == 0 or not h5py.is_hdf5(f):
+        print(f"CORRUPT FILE FOUND: {f}")
+        bad_files.append(f)
+
+# Move bad files to a quarantine folder so you can merge the rest
+if bad_files:
+    os.makedirs("quarantine", exist_ok=True)
+    for f in bad_files:
+        os.rename(f, os.path.join("quarantine", os.path.basename(f)))
+    print(f"Moved {len(bad_files)} bad files to /quarantine. You can now merge the rest.")
+else:
+    print("No corrupt files found.")
+```
+Once the bad file is quarantined, you can safely run your merging code on the remaining files.
+
+---
+
+### Step 2: Modifying `precompute_farm_layouts.py` for Future Runs
+
+When running large jobs (like your planned 50 seeds), you **do not want the entire merge to fail because of one bad worker**. 
+
+Instead of just stopping cleanly, the best practice for HPC/multiprocessing is to **detect the bad file, log it, skip it, and merge the successful ones.**
+
+Here is how you modify the merging section of `precompute_farm_layouts.py` (around line 448):
+
+```python
+import h5py
+import os
+import logging
+
+def main():
+    # ... [your previous multiprocessing code] ...
+    
+    # Let's assume `worker_files` is your list of files to merge
+    successful_merges = 0
+    failed_files = []
+
+    for worker_file in worker_files:
+        # 1. Check if file exists and is not empty
+        if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+            logging.error(f"Skipping {worker_file}: File is missing or empty.")
+            failed_files.append(worker_file)
+            continue
+            
+        # 2. RELIABLY check if it is a valid HDF5 file BEFORE opening
+        if not h5py.is_hdf5(worker_file):
+            logging.error(f"Skipping {worker_file}: Invalid HDF5 signature (corrupted).")
+            failed_files.append(worker_file)
+            continue
+
+        # 3. Open safely with a try/except block just in case
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # ... [YOUR EXISTING MERGING LOGIC GOES HERE] ...
+                
+                successful_merges += 1
+                
+        except OSError as e:
+            logging.error(f"Failed to read {worker_file} during merge: {e}")
+            failed_files.append(worker_file)
+            continue
+
+    # Final reporting
+    logging.info(f"Successfully merged {successful_merges}/{len(worker_files)} files.")
+    if failed_files:
+        logging.warning(f"The following {len(failed_files)} files failed and were skipped: {failed_files}")
+        # Optional: if you STRICTLY want the script to fail if even one is missing, 
+        # uncomment the next line:
+        # raise RuntimeError("Stopping process: Not all worker files were valid.")
+```
+
+### Why this fix works:
+1. **`h5py.is_hdf5(filepath)`**: This is a built-in utility specifically designed to read the binary header of a file and verify it is a valid HDF5 file *without* trying to mount the whole file structure. It prevents the `OSError` you experienced.
+2. **`os.path.getsize() == 0`**: Often, killed workers leave behind a 0-byte file. `is_hdf5` handles this, but checking the size explicitly is good practice.
+3. **`try...except OSError`**: Acts as a final safety net. If a file is valid HDF5 but corrupted internally (e.g., missing specific datasets your joining script expects), it catches the error and moves on to the next file instead of crashing your 9-hour job.

@@ -1,0 +1,101 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a specific HDF5 error. It occurs when `h5py` tries to open a file that it expects to be an HDF5 container, but the file's header (the "signature") is missing or invalid.
+
+**The likely causes are:**
+1.  **Empty/Truncated Files:** One of your worker processes likely crashed, was killed by an OOM (Out of Memory) killer, or hit a disk quota limit *after* creating the file but *before* writing the HDF5 metadata to it. This leaves a 0-byte or partial file on disk.
+2.  **Premature Access:** The main process tried to open a worker file before the worker had finished closing it (though this is less likely given you are using a pool/joining structure).
+3.  **The "2999/3000" Clue:** Your log shows `Completed 2999/3000 optimizations successfully`. This confirms that exactly one worker task failed or returned an error, but the script proceeded to the "merging" phase anyway, where it choked on the invalid file left behind by that one failed task.
+
+---
+
+### How to Modify the Script
+
+To make the script robust, you need to implement **Validation** (check files before merging) and **Strict Error Handling** (stop if a worker fails).
+
+#### 1. Add a Validation Utility
+Before trying to open a file with `h5py.File`, use `h5py.is_hdf5()` to verify it is valid.
+
+```python
+import os
+import h5py
+
+def is_valid_h5(filepath):
+    """Checks if a file exists and is a valid HDF5 file."""
+    if not os.path.exists(filepath):
+        return False
+    if os.path.getsize(filepath) == 0:
+        return False
+    return h5py.is_hdf5(filepath)
+```
+
+#### 2. Modify the Main Loop to Detect Worker Failure
+In your `main()` function, where you collect results from the multiprocessing pool, you should check if any worker returned a `None` or an Exception.
+
+**Old way (likely):**
+```python
+results = pool.map(worker_func, tasks)
+# ... proceeds to merge ...
+```
+
+**Improved way:**
+```python
+results = []
+for r in pool.imap_unordered(worker_func, tasks):
+    if r is None: # Assuming worker returns None on failure
+        print("CRITICAL: A worker failed. Aborting to prevent corrupt merge.")
+        pool.terminate()
+        sys.exit(1)
+    results.append(r)
+
+# Double-check files on disk before merging
+for worker_file in worker_files:
+    if not is_valid_h5(worker_file):
+        raise RuntimeError(f"Worker file {worker_file} is corrupt or incomplete!")
+```
+
+#### 3. Wrap the Merging Logic
+When you get to the part of the code around line 448 (where it currently crashes), wrap it in a `try-except` block to provide a better error message and prevent a "dirty" exit.
+
+```python
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... your merging logic ...
+except OSError as e:
+    print(f"Failed to open {worker_file}. The file might be corrupt.")
+    print(f"Size of file: {os.path.getsize(worker_file)} bytes")
+    raise e
+```
+
+---
+
+### How to recover your data now?
+
+Since you have 2999/3000 files, you don't want to lose the 9 hours of work. You can manually identify and remove the "bad" file so the script can finish the merge for the other 2999.
+
+**Run this snippet in the directory where your worker files are:**
+
+```python
+import os
+import h5py
+
+worker_dir = "./path_to_your_worker_files" # Update this
+files = [f for f in os.listdir(worker_dir) if f.endswith('.h5')]
+
+for f in files:
+    full_path = os.path.join(worker_dir, f)
+    if not h5py.is_hdf5(full_path):
+        print(f"CORRUPT FILE FOUND: {full_path}")
+        # Move it out of the way
+        os.rename(full_path, full_path + ".bad")
+```
+
+**Once the `.bad` file is moved/deleted:**
+1.  Modify your `precompute_farm_layouts.py` to **skip** missing files during the merge phase instead of crashing.
+2.  Run the script again. It will merge the 2999 successful ones.
+3.  You will only need to re-run the 1 missing seed manually.
+
+### Summary of Recommendations
+1.  **Check disk space/quota:** 9 hours of processing often generates large files; ensure you aren't hitting a "Disk Quota Exceeded" error.
+2.  **Use `imap` with error checking:** Don't let the script reach the merge phase if the worker count doesn't match the expected success count.
+3.  **Validate HDF5 signatures:** Use `h5py.is_hdf5()` before attempting to read.

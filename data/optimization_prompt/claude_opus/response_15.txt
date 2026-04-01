@@ -1,0 +1,241 @@
+Looking at this error, it appears that one of the worker HDF5 files is corrupted or incomplete. The error "file signature not found" typically means the file doesn't have a valid HDF5 header. This likely happened because a worker process was interrupted while writing to its file.
+
+Here's how to modify the script to handle this issue more robustly:
+
+## 1. Add validation before joining worker files:
+
+```python
+def validate_hdf5_file(filepath):
+    """Check if an HDF5 file is valid and can be opened."""
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access the file structure
+            if 'layouts' not in f:
+                return False, "Missing 'layouts' dataset"
+            # Optionally check for expected attributes
+            return True, "Valid"
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    # ... existing code ...
+    
+    # After all workers complete, validate files before joining
+    print("\nValidating worker files...")
+    valid_files = []
+    corrupted_files = []
+    
+    for worker_file in worker_files:
+        is_valid, error_msg = validate_hdf5_file(worker_file)
+        if is_valid:
+            valid_files.append(worker_file)
+        else:
+            corrupted_files.append((worker_file, error_msg))
+            logging.error(f"Corrupted file {worker_file}: {error_msg}")
+    
+    if corrupted_files:
+        print(f"\nWARNING: {len(corrupted_files)} corrupted worker files detected:")
+        for file, error in corrupted_files:
+            print(f"  - {file}: {error}")
+        
+        # Option 1: Continue with valid files only
+        if valid_files:
+            response = input(f"\nContinue with {len(valid_files)} valid files? (y/n): ")
+            if response.lower() != 'y':
+                raise RuntimeError("Aborted due to corrupted files")
+        else:
+            raise RuntimeError("No valid worker files found!")
+    
+    # Join only valid files
+    print(f"\nJoining {len(valid_files)} valid worker files...")
+    # ... rest of joining code using valid_files instead of worker_files ...
+```
+
+## 2. Add periodic flushing to prevent data loss:
+
+```python
+def optimize_layout_worker(args):
+    """Worker function with periodic flushing"""
+    worker_id, tasks, output_file = args
+    
+    # Open with SWMR (Single Writer Multiple Reader) mode for better resilience
+    with h5py.File(output_file, 'w', libver='latest') as h5f:
+        h5f.swmr_mode = True  # Enable SWMR mode
+        
+        # ... existing setup code ...
+        
+        for i, (farm_idx, turbine_type, seed) in enumerate(tasks):
+            try:
+                # ... existing optimization code ...
+                
+                # Flush to disk periodically (every 10 tasks)
+                if (i + 1) % 10 == 0:
+                    h5f.flush()
+                    
+            except Exception as e:
+                # ... existing error handling ...
+```
+
+## 3. Add recovery mechanism to extract data from partial files:
+
+```python
+def recover_partial_data(worker_files, output_file):
+    """Attempt to recover data from partially written files."""
+    recovered_count = 0
+    total_attempted = 0
+    
+    with h5py.File(output_file, 'w') as h5f_out:
+        # ... create output structure ...
+        
+        for worker_file in worker_files:
+            total_attempted += 1
+            try:
+                with h5py.File(worker_file, 'r') as h5f_in:
+                    if 'layouts' in h5f_in:
+                        # Copy whatever data is available
+                        layouts_in = h5f_in['layouts']
+                        for key in layouts_in.keys():
+                            if key not in h5f_out['layouts']:
+                                h5f_out.copy(layouts_in[key], h5f_out['layouts'], name=key)
+                                recovered_count += 1
+            except Exception as e:
+                logging.warning(f"Could not recover data from {worker_file}: {e}")
+                # Try lower-level recovery
+                try:
+                    # Attempt to read with different drivers or settings
+                    with h5py.File(worker_file, 'r', driver='sec2') as h5f_in:
+                        # ... attempt recovery ...
+                        pass
+                except:
+                    pass
+    
+    print(f"Recovered {recovered_count} layouts from {total_attempted} files")
+    return recovered_count
+```
+
+## 4. Add checkpointing to main process:
+
+```python
+def main():
+    # ... existing setup ...
+    
+    # Create checkpoint file to track completed tasks
+    checkpoint_file = os.path.join(output_dir, 'checkpoint.json')
+    completed_tasks = set()
+    
+    if os.path.exists(checkpoint_file):
+        with open(checkpoint_file, 'r') as f:
+            completed_tasks = set(map(tuple, json.load(f)))
+        print(f"Resuming from checkpoint: {len(completed_tasks)} tasks already completed")
+    
+    # Filter out already completed tasks
+    remaining_tasks = [t for t in all_tasks if tuple(t) not in completed_tasks]
+    
+    # ... run optimization ...
+    
+    # Save checkpoint periodically
+    def save_checkpoint():
+        with open(checkpoint_file, 'w') as f:
+            json.dump(list(completed_tasks), f)
+```
+
+## 5. Complete robust version with all improvements:
+
+```python
+import signal
+import sys
+
+class GracefulInterruptHandler:
+    def __init__(self):
+        self.interrupted = False
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+    
+    def _signal_handler(self, signum, frame):
+        self.interrupted = True
+        print("\nGraceful shutdown initiated...")
+
+def main():
+    interrupt_handler = GracefulInterruptHandler()
+    
+    # ... existing setup code ...
+    
+    try:
+        # Start worker processes with proper cleanup
+        with ProcessPoolExecutor(max_workers=num_workers) as executor:
+            futures = []
+            for worker_id, worker_tasks in enumerate(task_chunks):
+                worker_file = os.path.join(output_dir, f'worker_{worker_id}.h5')
+                future = executor.submit(optimize_layout_worker, 
+                                       (worker_id, worker_tasks, worker_file))
+                futures.append(future)
+            
+            # Monitor progress with interrupt checking
+            completed = 0
+            with tqdm(total=len(all_tasks), desc="Optimizing layouts") as pbar:
+                while futures and not interrupt_handler.interrupted:
+                    done, pending = wait(futures, timeout=1.0)
+                    for future in done:
+                        try:
+                            result = future.result()
+                            completed += len(result)
+                            pbar.update(len(result))
+                        except Exception as e:
+                            logging.error(f"Worker failed: {e}")
+                    futures = list(pending)
+            
+            if interrupt_handler.interrupted:
+                print("Cancelling remaining tasks...")
+                executor.shutdown(wait=False)
+                # Wait a bit for workers to save their current state
+                time.sleep(5)
+    
+    except Exception as e:
+        logging.error(f"Error during optimization: {e}")
+    
+    finally:
+        # Always attempt to join whatever data was successfully written
+        print("\nAttempting to recover and join data...")
+        
+        # Find all worker files (including partial ones)
+        worker_files = glob.glob(os.path.join(output_dir, 'worker_*.h5'))
+        
+        if worker_files:
+            # Try recovery first
+            recovery_file = os.path.join(output_dir, 'recovered_layouts.h5')
+            recovered = recover_partial_data(worker_files, recovery_file)
+            
+            if recovered > 0:
+                print(f"Successfully recovered {recovered} layouts")
+                # Optionally merge with main output file
+            else:
+                print("No data could be recovered")
+```
+
+To use this improved script:
+
+1. **Run with the robust version** - it will handle interruptions better
+2. **If it fails**, you can try to recover data using:
+   ```bash
+   python recover_layouts.py --input-dir /path/to/output/dir --output recovered_layouts.h5
+   ```
+3. **Check partial files** manually:
+   ```python
+   import h5py
+   import os
+   
+   for f in os.listdir('.'):
+       if f.startswith('worker_') and f.endswith('.h5'):
+           try:
+               with h5py.File(f, 'r') as hf:
+                   print(f"{f}: {len(hf['layouts'])} layouts")
+           except Exception as e:
+               print(f"{f}: ERROR - {e}")
+   ```
+
+This approach ensures that:
+- Corrupted files are detected before the join operation
+- Data is periodically flushed to disk
+- The process can be interrupted gracefully
+- Partial data can be recovered
+- The script can resume from checkpoints

@@ -1,0 +1,126 @@
+Based on the traceback and log output, here's a precise diagnosis and solution to reliably detect and handle invalid worker files:
+
+### Diagnosis
+1. **Core Issue**: One worker file is corrupted or incomplete (missing HDF5 signature), likely because:
+   - A worker process crashed *during* file write (before completing the HDF5 structure)
+   - Filesystem issues (disk full, permissions)
+   - Worker exited prematurely without finishing the write
+
+2. **Why It's Not Detected Earlier**:
+   - The progress bar (`Optimizing layouts: 100%|██████████| 3000/3000`) only tracks *process completion*, **not** file validity
+   - Main process assumes all worker files are valid after processes finish
+   - The `h5py.File()` call fails *during aggregation* (too late to recover)
+
+3. **Critical Flaw in Current Workflow**:
+   ```python
+   # Problematic pattern in main process:
+   for worker_file in worker_files:
+       with h5py.File(worker_file, 'r') as h5_in:  # Fails HERE for corrupt file
+           # Process data
+   ```
+   - No validation before opening files
+   - First invalid file crashes entire aggregation
+
+4. **Why 2999/3000 Success?**  
+   The log shows `Completed 2999/3000 optimizations successfully` because:
+   - 2999 workers completed *execution* (process exited cleanly)
+   - But 1 worker produced an *invalid file* (execution succeeded but output was corrupt)
+
+---
+
+### Solution: Modify Worker + Main Process
+Add **two critical safeguards** to detect invalid files early and fail cleanly:
+
+#### 1. Worker-Side: Atomic File Writes (Prevent Corruption)
+**Modify worker process** to write to a temp file first, then rename atomically:
+```python
+# IN WORKER PROCESS (replace existing file write code)
+def write_worker_result(worker_file, data):
+    temp_file = f"{worker_file}.tmp"
+    try:
+        with h5py.File(temp_file, 'w') as f:
+            # ... write data ...
+        os.replace(temp_file, worker_file)  # Atomic rename (fixes partial writes)
+    except Exception as e:
+        # Critical: Log error but DO NOT exit worker - main will detect missing file
+        logger.error(f"Worker failed to write {worker_file}: {str(e)}")
+        # Optional: Create empty sentinel file to indicate failure
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        open(f"{worker_file}.FAILED", 'a').close()  # Flag for main process
+```
+
+#### 2. Main Process: Validate Files Before Aggregation
+**Modify main process** to validate *all* files before processing:
+```python
+# IN MAIN PROCESS (replace aggregation loop)
+def validate_worker_files(worker_files):
+    invalid_files = []
+    for f in worker_files:
+        # Check 1: File exists and isn't empty
+        if not os.path.exists(f) or os.path.getsize(f) == 0:
+            invalid_files.append((f, "Missing or empty"))
+            continue
+        
+        # Check 2: Valid HDF5 signature (lightweight)
+        try:
+            with open(f, 'rb') as check:
+                if check.read(8) != b'\x89HDF\r\n\x1a\n':
+                    invalid_files.append((f, "Invalid HDF5 signature"))
+        except Exception as e:
+            invalid_files.append((f, f"Read error: {str(e)}"))
+    
+    return invalid_files
+
+# BEFORE starting aggregation (after workers complete):
+invalid = validate_worker_files(worker_files)
+if invalid:
+    logger.critical("INVALID WORKER FILES DETECTED:")
+    for f, reason in invalid:
+        logger.critical(f"  - {f}: {reason}")
+    sys.exit(1)  # Clean exit BEFORE aggregation
+
+# PROCEED ONLY IF ALL FILES VALID
+for worker_file in worker_files:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... safe aggregation ...
+```
+
+---
+
+### Key Improvements
+| **Issue**                | **Fix**                                                                 | **Why It Works**                                                                 |
+|--------------------------|-------------------------------------------------------------------------|--------------------------------------------------------------------------------|
+| Partial writes           | Atomic rename via `.tmp` → final file                                   | OS guarantees rename is atomic; main process never sees incomplete files       |
+| Undetected corruption    | Pre-aggregation validation (signature check + size)                     | Catches invalid files *before* `h5py` tries to parse them                      |
+| Silent worker failures   | `.FAILED` sentinel files + explicit validation                          | Main process knows *which* worker failed (no guessing)                         |
+| Dirty shutdown           | `sys.exit(1)` *before* aggregation starts                               | Prevents partial results; no corrupted output files generated                  |
+| Recovery info            | Detailed logs of invalid files + reasons                                | Immediate diagnosis (e.g., "farm9_type5_seed49.h5: Invalid HDF5 signature")    |
+
+---
+
+### Why This Solves Your Specific Error
+1. **Prevents the `file signature not found` error**:  
+   The pre-check `if check.read(8) != b'\x89HDF\r\n\x1a\n'` will catch invalid files *before* `h5py` attempts to open them.
+
+2. **Stops cleanly at first sign of trouble**:  
+   Exits with `sys.exit(1)` during validation phase – **before** attempting aggregation.
+
+3. **Recovers missing data easily**:  
+   With `.FAILED` sentinel files, you can immediately identify which optimization failed (e.g., `farm9_type5_seed49.h5.FAILED`) and rerun just that job.
+
+> 💡 **Pro Tip**: Add this to your main process to auto-rerun failed jobs:
+> ```python
+> failed_jobs = [f for f in worker_files if os.path.exists(f"{f}.FAILED")]
+> if failed_jobs:
+>     logger.info(f"Rerunning {len(failed_jobs)} failed jobs...")
+>     rerun_optimizations(failed_jobs)  # Your rerun logic here
+> ```
+
+This approach ensures:
+- ✅ No more late-stage crashes during aggregation
+- ✅ Immediate detection of invalid files
+- ✅ Clean exit with actionable diagnostics
+- ✅ Simple recovery for missing data (rerun only failed jobs)
+
+Implement both worker and main process changes – the atomic writes prevent corruption, while the validation ensures early detection. This is the industry-standard pattern for reliable parallel file processing.

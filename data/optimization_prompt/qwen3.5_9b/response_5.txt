@@ -1,0 +1,136 @@
+### Diagnosis
+
+Based on the traceback and logs, here is the breakdown of what happened:
+
+1.  **The Error:** `OSError: Unable to synchronously open file (file signature not found)`.
+    *   **Meaning:** The file `worker_file` exists on disk, but it is **not a valid HDF5 file**. It is likely empty, corrupted, truncated, or actually a temporary file that was renamed incorrectly.
+    *   **Timing:** The script successfully processed 2999 optimizations. The crash happened immediately after reporting completion, while trying to open the final worker file (likely the one associated with the last seed or iteration).
+2.  **The Cause:** This is a **Write Integrity Failure**.
+    *   The worker process (that generated the file) likely finished its calculation but crashed or was killed before it could close the HDF5 file handle properly.
+    *   Alternatively, the main script might be pointing to a stale path or a file that was overwritten by a temporary process.
+3.  **The "Joining" Misconception:** You mentioned, "It looks like the joining operation is what killed us."
+    *   **Correction:** The traceback shows the crash occurs at `with h5py.File(worker_file, 'r')`. This is the **Opening/Validation** step, not the joining logic. The joining logic happens *after* the file is successfully opened. The script died trying to *read* the data, which implies the data file is physically broken.
+4.  **Recovery Potential:** **Low.** If an HDF5 file has a "file signature not found" error, it is almost certainly unrecoverable. The data inside is likely lost.
+
+---
+
+### How to Fix the Script
+
+To ensure this is detected reliably and the process stops cleanly, you need to implement **Pre-Validation** and **Robust Error Handling**.
+
+Here is how you should modify the code around **Line 448** (`with h5py.File...`).
+
+#### 1. Add Pre-Checks (Integrity Validation)
+Before trying to open the file in `h5py`, check if it exists and is large enough.
+
+#### 2. Wrap in Try/Except
+Catch the `OSError` specifically to prevent the whole script from crashing with a raw python traceback (which hides the file path) and instead log it, then exit cleanly.
+
+#### 3. Suggested Code Modification
+
+Replace the code block around line 448 with this logic:
+
+```python
+import os
+import sys
+# Assuming you have your imports above
+
+# ... previous code ...
+
+# --- MODIFIED SECTION START ---
+def read_worker_data(worker_file):
+    """
+    Safely reads a worker HDF5 file. 
+    Returns (data, status_code) where status_code is 0 for success, 1 for failure.
+    """
+    # 1. Check if file exists
+    if not os.path.exists(worker_file):
+        print(f"[ERROR] Worker file missing: {worker_file}")
+        return None, 1
+
+    # 2. Check file size (prevent opening empty files)
+    file_size = os.path.getsize(worker_file)
+    if file_size == 0:
+        print(f"[ERROR] Worker file is empty: {worker_file}")
+        return None, 1
+
+    # 3. Attempt to open and validate HDF5 signature
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Optional: Check if it has the expected root group or dataset
+            # h5_in.info.verify() 
+            data = h5_in['/your_dataset_name'] # Replace with actual key
+            return data, 0
+    except OSError as e:
+        # Specific handler for "Not a valid HDF5 file"
+        print(f"[CRITICAL] Invalid HDF5 signature detected: {worker_file}")
+        print(f"[CRITICAL] Error details: {e}")
+        
+        # Optional: Save the bad filename to a list for later analysis
+        # with open('invalid_files.log', 'a') as log:
+        #     log.write(f"{worker_file}\n")
+        
+        # 4. Decide: Stop cleanly or Skip?
+        # You asked for "stops the process cleanly if any worker file is invalid".
+        # We will raise a StopIteration or custom exception to halt execution.
+        raise FileCorruptionError(f"Failed to read {worker_file}: {e}")
+    except KeyError:
+        # Handle case where file is valid but missing expected data
+        print(f"[WARNING] Missing dataset in {worker_file}: {e}")
+        return None, 1
+    # --- MODIFIED SECTION END ---
+
+# Inside your main loop (around line 448):
+try:
+    data, status = read_worker_data(worker_file)
+    if status != 0:
+        print(f"Stopping execution due to invalid worker file: {worker_file}")
+        sys.exit(1) # Clean exit code 1
+        
+    # Continue with your joining/aggregation logic here...
+    
+except FileCorruptionError as e:
+    # This catches the specific error defined in read_worker_data
+    print(f"Process halting: {e}")
+    # Log the specific seed/index that failed if you have a variable for it
+    sys.exit(1)
+```
+
+### Implementation Notes
+
+1.  **Define `FileCorruptionError`:**
+    At the top of your script, define this custom exception class so the `try/except` block catches it explicitly, rather than letting it bubble up as a generic `OSError`.
+    ```python
+    class FileCorruptionError(Exception):
+        pass
+    ```
+
+2.  **Why Stop vs. Skip?**
+    *   **Skip:** If you skip the bad file, your final aggregation (joining) might fail later because the data structure is incomplete.
+    *   **Stop:** Stopping is safer for debugging. It leaves the environment in a known state so you can inspect the disk.
+    *   **Recommendation:** Since 2999/3000 worked, **stop cleanly**. Do not try to join the remaining 1 file.
+
+### Recovery Strategy for Your Data
+
+Since the specific file (Seed 3000) is corrupted:
+
+1.  **Preserve the Good Data:**
+    Check if your script saves a "Master File" (e.g., `all_results.h5`) periodically during the loop. If you are running 3000 iterations, check if there is a checkpoint file from iteration 2990.
+    *   *Command:* Look in your working directory for `*.h5` files with a timestamp.
+2.  **Re-run the Failed Seed:**
+    Since the error occurred at the very end (Seed 3000), and you want to run for 50 seeds, you can modify the script arguments to re-run *only* the failed seed.
+    *   Locate the script argument that defines the seed range (e.g., `--start-seed 2999`).
+    *   Run the script again with a smaller scope to regenerate just that specific worker file.
+3.  **Inspect the Worker Directory:**
+    If you have access to the raw worker files, look for:
+    *   `.h5` files that are exactly 0 bytes.
+    *   `.h5` files that are significantly smaller than the median size.
+    *   Files with extensions like `.h5.tmp` that might be the actual data source.
+
+### Summary of Changes
+1.  **Validate file existence and size** before opening.
+2.  **Catch `OSError`** specifically around `h5py.File`.
+3.  **Raise a custom error** or `sys.exit()` to ensure the script stops immediately upon corruption rather than crashing with a confusing trace.
+4.  **Do not attempt to join** a corrupted file; it will cause `KeyError` or `AttributeError` later, which is harder to debug.
+
+By implementing these checks, if Seed 3000 fails again in the future, the script will log exactly which file is bad and terminate immediately, allowing you to fix the cause (e.g., disk space, memory limit on worker, or OS kill signal) before re-running.

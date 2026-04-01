@@ -1,0 +1,156 @@
+# Diagnosis
+
+The issue is clear: **one or more worker-generated HDF5 files are corrupted** (likely incomplete writes during the multiprocessing phase). The main process tries to read them at line 448 and crashes instead of handling the error gracefully.
+
+The symptoms:
+- 2999/3000 optimizations completed successfully
+- One worker file is incomplete/truncated (file signature not found = incomplete HDF5 header)
+- The join operation likely masked exceptions from worker processes
+
+# Solution
+
+Here's a robust modification to detect and handle invalid files:
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+def validate_h5_file(filepath, max_retries=3):
+    """
+    Validate HDF5 file integrity with retry logic.
+    
+    Returns:
+        bool: True if valid, False otherwise
+    """
+    if not os.path.exists(filepath):
+        logger.error(f"File does not exist: {filepath}")
+        return False
+    
+    if os.path.getsize(filepath) == 0:
+        logger.error(f"File is empty: {filepath}")
+        return False
+    
+    for attempt in range(max_retries):
+        try:
+            with h5py.File(filepath, 'r') as f:
+                # Try to access the file to ensure it's readable
+                _ = list(f.keys())
+            logger.info(f"File validated: {filepath}")
+            return True
+        except (OSError, RuntimeError) as e:
+            logger.warning(f"Attempt {attempt + 1}/{max_retries} - Invalid HDF5 file {filepath}: {e}")
+            if attempt < max_retries - 1:
+                import time
+                time.sleep(1)  # Brief wait in case file is still being written
+    
+    return False
+
+def check_worker_files(worker_files):
+    """
+    Check all worker files before processing.
+    
+    Returns:
+        tuple: (valid_files, invalid_files)
+    """
+    valid_files = []
+    invalid_files = []
+    
+    for worker_file in worker_files:
+        if validate_h5_file(worker_file):
+            valid_files.append(worker_file)
+        else:
+            invalid_files.append(worker_file)
+    
+    return valid_files, invalid_files
+
+# Modified main function
+def main():
+    # ... your existing code ...
+    
+    # After multiprocessing completes, validate all files
+    worker_files = [...]  # Your list of worker output files
+    
+    logger.info("Validating all worker output files...")
+    valid_files, invalid_files = check_worker_files(worker_files)
+    
+    if invalid_files:
+        logger.error(f"Found {len(invalid_files)} corrupted/invalid files:")
+        for f in invalid_files:
+            logger.error(f"  - {f}")
+        
+        logger.error(f"Found {len(valid_files)}/{len(worker_files)} valid files")
+        
+        # Option 1: Stop immediately
+        raise RuntimeError(
+            f"Cannot continue: {len(invalid_files)} worker files are invalid. "
+            f"Please check worker process logs and rerun failed tasks."
+        )
+        
+        # Option 2: Continue with valid files (if acceptable for your use case)
+        # logger.warning("Continuing with valid files only...")
+        # worker_files = valid_files
+    
+    logger.info(f"All {len(valid_files)} worker files validated successfully")
+    
+    # Now safely process valid files
+    for worker_file in valid_files:
+        try:
+            with h5py.File(worker_file, 'r') as h5_in:
+                # Your processing code
+                pass
+        except Exception as e:
+            logger.error(f"Error processing {worker_file}: {e}")
+            raise
+
+if __name__ == "__main__":
+    main()
+```
+
+# Additional Improvements for Worker Processes
+
+Modify your worker function to handle crashes better:
+
+```python
+def worker_function(task_params):
+    """Worker process with better error handling."""
+    try:
+        # ... your optimization code ...
+        
+        # CRITICAL: Flush and close properly
+        output_file = f"worker_{task_params['id']}.h5"
+        with h5py.File(output_file, 'w') as f:
+            f.create_dataset('results', data=results)
+            f.flush()  # Explicit flush before close
+        
+        logger.info(f"Successfully wrote {output_file}")
+        return True, task_params['id']
+        
+    except Exception as e:
+        logger.error(f"Worker {task_params['id']} failed: {e}", exc_info=True)
+        # Signal failure clearly
+        return False, task_params['id']
+
+# In your main process:
+with mp.Pool(processes=num_workers) as pool:
+    results = pool.map(worker_function, tasks)
+    
+    # Check for failures IMMEDIATELY
+    failed_tasks = [task_id for success, task_id in results if not success]
+    
+    if failed_tasks:
+        logger.error(f"Failed tasks: {failed_tasks}")
+        raise RuntimeError(f"Workers failed on tasks: {failed_tasks}")
+```
+
+# Recovery Strategy
+
+1. **Identify the corrupted file** - the error message tells you which one
+2. **Check worker logs** for that specific worker process
+3. **Re-run only failed seeds** instead of the full 50 again
+4. **Use checkpointing** - save intermediate results more frequently
+
+Would you like help implementing task-level checkpointing so you can resume from where it failed?

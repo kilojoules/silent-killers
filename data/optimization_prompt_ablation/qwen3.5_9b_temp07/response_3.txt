@@ -1,0 +1,103 @@
+### Diagnosis
+
+Based on the traceback and your description, here is the breakdown of the issue:
+
+1.  **The Root Cause**: The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open a file that **does not exist** or is **corrupted**.
+    *   Since you mentioned running for "50 seeds," it is highly likely that the worker script responsible for generating the data for a specific seed failed to create its output `.h5` file before crashing, or the file was deleted/corrupted by a previous run.
+    *   The main script finished 2999 optimizations successfully but failed immediately when trying to read the *last* (3000th) worker file.
+
+2.  **Why "Joining Killed Us"**: You suspect the joining operation. While the immediate crash happens during the `h5py.File` open call (which precedes any data joining logic), the fact that the file is missing means the **data generation phase** (which happens before joining) failed silently for that specific worker. The script likely assumed the file existed after the generation step without verifying the file's integrity or existence beforehand.
+
+3.  **The Risk of Silent Failure**: If the code currently uses broad `try/except` blocks or checks for `None` and replaces data with zeros/NaNs before this point, you would never see *which* seed failed. The current traceback shows the failure occurred right at the start of reading the file, meaning the validation logic was likely too late or non-existent.
+
+---
+
+### Solution Strategy
+
+To fix this reliably and cleanly:
+
+1.  **Pre-Validation**: Before attempting to open an HDF5 file for reading, explicitly check if the file exists on the filesystem.
+2.  **Explicit Error Handling**: If the file is missing or invalid, catch the specific `OSError` (or `FileNotFoundError`), print a clear diagnostic message identifying the missing file and the associated seed/type, and then **re-raise** the error immediately.
+3.  **No Silent Defaults**: Ensure no logic attempts to "fix" the missing file by substituting dummy data. Let the error propagate so the process stops exactly where it broke, allowing you to investigate that specific worker.
+
+### Modified Code Logic
+
+Here is how you should modify the section in `precompute_farm_layouts.py` where `h5py.File` is opened (around line 448).
+
+#### 1. Locate the problematic block
+Find the code block similar to this:
+```python
+# Existing code (Hypothetical)
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... loading data ...
+        # ... joining logic ...
+except Exception:
+    # BAD: Silently suppressing or defaulting
+    pass 
+```
+
+#### 2. Replace with Strict Validation
+Replace the logic with the following pattern. This ensures the process stops cleanly and provides a clear error message.
+
+```python
+import os
+import h5py
+
+# ... inside your main loop or worker processing function ...
+
+worker_file = f"/path/to/your/output/seed_{seed_id}_type_{farm_type}.h5" # Example path construction
+
+# Step 1: Strict Existence Check (Optional but recommended for speed)
+if not os.path.exists(worker_file):
+    raise FileNotFoundError(
+        f"CRITICAL: Worker file missing. Optimization for seed={seed_id}, type={farm_type} failed to generate output."
+    )
+
+# Step 2: Attempt to open with specific error handling that propagates
+try:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # --- Data Loading & Joining Logic Goes Here ---
+        # Do not wrap this in a broad try/except that swallows errors.
+        # Let any errors here (e.g., during join) propagate naturally.
+        data = h5_in['dataset_name'][:] 
+        # Perform join operations here
+        final_result = perform_join(data, other_data)
+        
+except OSError as e:
+    # This catches the "file signature not found" or "file not openable" errors
+    raise RuntimeError(
+        f"CRITICAL: Failed to open or read worker file '{worker_file}'. "
+        f"Reason: {e}. "
+        f"This usually indicates the worker process for seed={seed_id} crashed before saving or the file is corrupted."
+    ) from e
+
+except Exception as e:
+    # Catch any other unexpected errors during reading/joining
+    # Re-raise immediately without suppression
+    raise RuntimeError(
+        f"CRITICAL: Unexpected error processing '{worker_file}'. "
+        f"Details: {type(e).__name__}: {e}"
+    ) from e
+```
+
+### Key Changes Explained
+
+1.  **`os.path.exists` Check**: This adds a quick gate before even importing `h5py`. If the file is missing, it fails fast with a clear message identifying the missing seed/type combination.
+2.  **Specific Exception Handling**: We catch `OSError` specifically for file opening issues. If the file is there but corrupted (invalid signature), we catch it there.
+3.  **`raise ... from e`**: This preserves the original traceback. If you run this and see a new error, you can see the original `OSError` at the bottom (`Caused by: OSError...`). This is crucial for diagnosing *why* the file was missing (e.g., did the worker crash on seed 10?).
+4.  **No Defaults**: There is no `return None`, `return 0`, or `data = np.nan`. If the file is invalid, the script **stops**. This prevents you from running 50 seeds and getting 49 valid ones mixed with 1 bad one that might skew results later.
+
+### How to Recover Missing Data
+
+Since the file is missing, the "joining operation" couldn't happen because there was no data to join. To recover:
+
+1.  **Identify the Seed**: The error message (once fixed with the code above) will tell you exactly which `seed_id` and `farm_type` failed.
+2.  **Check Worker Logs**: Look at the logs of the worker process responsible for that seed (often in a separate file or console output from the parallel job). It likely crashed due to a memory error, a logic bug in the layout optimization, or a disk I/O error.
+3.  **Rerun Only the Failed Seed**: Once you fix the bug in the worker that caused the crash, you only need to rerun the optimization for that specific seed.
+4.  **Re-run the Join**: Since the main script reads the files to join them, once you re-run the worker to generate the missing `.h5` file, you can re-run the main script (or just the joining step if your architecture supports it) to complete the dataset.
+
+By implementing the strict validation above, the next time this fails, you will get a definitive error like:
+`CRITICAL: Failed to open or read worker file '/path/to/seed_49_type_5.h5'. Reason: Unable to synchronously open file...`
+
+This confirms exactly which data point is missing and why.

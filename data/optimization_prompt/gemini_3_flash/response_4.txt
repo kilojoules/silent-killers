@@ -1,0 +1,97 @@
+### Diagnosis: What happened?
+
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that one of your worker HDF5 files is **corrupt, empty, or truncated**.
+
+In HDF5, the "signature" is a specific sequence of bytes at the start of the file. If a worker process crashes (e.g., due to a Segfault, OOM kill, or a filesystem timeout) after creating the file but before writing the header, the file exists on disk but is invalid.
+
+**Why did it happen now?**
+1.  **Partial Completion:** Your log shows `Completed 2999/3000`. One task likely failed or was interrupted right at the end.
+2.  **Race Condition/I/O Latency:** On high-performance computing (HPC) clusters (like `/work/users/...`), there is often a delay between a worker closing a file and the metadata being visible to the master node.
+3.  **The "Joining" Phase:** Your script successfully ran the optimizations, but when it tried to open the individual worker files to merge them into a single master file, it hit the "dead" file left behind by the 3000th task.
+
+---
+
+### How to modify the script for reliability
+
+To fix this, you need to add **validation** during the joining phase and **defensive checks** in the worker processes.
+
+#### 1. Use `h5py.is_hdf5()` to validate files
+Before attempting to open a file for merging, verify it is a valid HDF5 file.
+
+#### 2. Implement a "Try-Except" block in the Merger
+Instead of letting the whole script crash, log the specific filename that failed so you can investigate it.
+
+#### 3. Ensure Workers Flush to Disk
+In the worker function, ensure `h5_file.close()` is called explicitly in a `finally` block.
+
+---
+
+### Modified Code Snippet (The "Joining" Logic)
+
+Locate the loop in your `main()` function (around line 448) where you iterate over `worker_files`. Replace it with this robust version:
+
+```python
+import os
+import h5py
+import logging
+
+# ... inside main() ...
+
+successful_merges = 0
+failed_files = []
+
+for worker_file in worker_files:
+    # 1. Check if file exists and is not 0 bytes
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file missing or empty: {worker_file}")
+        failed_files.append(worker_file)
+        continue
+
+    # 2. Check if it's actually a valid HDF5 file
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"Worker file is not a valid HDF5 (corrupt signature): {worker_file}")
+        failed_files.append(worker_file)
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # --- YOUR EXISTING MERGE LOGIC HERE ---
+            # e.g., copy datasets to the master file
+            # h5_in.copy('dataset', master_h5)
+            successful_merges += 1
+    except Exception as e:
+        logging.error(f"Failed to read {worker_file}: {str(e)}")
+        failed_files.append(worker_file)
+
+# Summary and Clean Exit
+if failed_files:
+    logging.critical(f"Merge incomplete! {len(failed_files)} files were invalid.")
+    logging.critical(f"Invalid files: {failed_files}")
+    # Decide if you want to stop or keep the partial result
+    # sys.exit(1) 
+else:
+    logging.info(f"Successfully merged all {successful_merges} files.")
+```
+
+---
+
+### How to recover the missing data?
+
+Since you have 2999 successful optimizations and only 1 failed, you don't want to re-run the whole 9-hour process.
+
+1.  **Identify the culprit:** Run a small script to find the empty file:
+    ```python
+    import os
+    import h5py
+    for i in range(3000):
+        fname = f"worker_{i}.h5" # Adjust to your naming convention
+        if not os.path.exists(fname) or os.path.getsize(fname) == 0 or not h5py.is_hdf5(fname):
+            print(f"File {fname} is the broken one.")
+    ```
+2.  **Manual Patch:** Once you find the broken seed/index, you can manually run the script for *just that one seed* and then run your merge logic again.
+3.  **Partial Merge:** Use the modified code above to merge the 2999 good files into your final output. 2999/3000 is usually statistically sufficient for most farm layout optimizations unless you strictly require that specific seed.
+
+### Pro-Tip for Long Runs
+If this is running on a cluster (SLURM/LSF), the worker likely died because of a **Time Limit** or **Memory Limit**. 
+*   Check your `sacct` or job logs for "Out Of Memory" or "TIMEOUT".
+*   If you are using `multiprocessing.Pool`, consider using `imap_unordered` with a `try/except` inside the worker function to catch errors before they bubble up and kill the pool.

@@ -1,0 +1,221 @@
+Thanks for sharing your code! Overall, you have a solid approach with a Bayesian optimization loop, flexible model selection (MODEL and DOWNWIND flags), and a sensible evaluation function. Your comments about modularizing and improving flow field plots to report average and P90 errors are spot-on.
+
+Here are some high-level thoughts:
+
+---
+
+### 1. Modularization & Code Structure
+
+Right now, the code is mostly script-like with large chunks inside `evaluate_rmse()` and global logic for constructing models and running simulations. This can be improved by:
+
+- Encapsulating model creation into a function (e.g., `build_wfm(params, model, downwind)`).
+- Separating data loading and preprocessing.
+- Extracting plotting into separate functions.
+- Passing parameters explicitly instead of relying on global variables.
+- Using classes or dataclasses to hold model/configuration state if complexity grows.
+
+This will improve readability, reusability, and testability.
+
+---
+
+### 2. Handling Deficits and Velocity Fields
+
+You mentioned that `flow_map.WS_eff` is velocity, while your reference data is velocity deficits. Your current error calculation is:
+
+```python
+pred = (sim_res.WS - flow_map.WS_eff.isel(h=0)) / sim_res.WS
+diff = observed_deficit.T - pred
+```
+
+This looks like you are converting predicted velocity and reference deficit inconsistently. To be consistent:
+
+- Convert both to deficits or both to velocities before comparison.
+- For example, if `observed_deficit` is a deficit (fractional velocity reduction), and if `flow_map.WS_eff` is velocity, then predicted deficit = `(sim_res.WS - flow_map.WS_eff) / sim_res.WS`.
+- Double-check shapes and coordinate alignment.
+- Consider adding a diagnostic plot of velocity vs deficit to verify.
+
+---
+
+### 3. Error Metrics: Average & P90
+
+To improve reporting:
+
+- Calculate error statistics across spatial points and time steps.
+- For example:
+
+```python
+errors = np.abs(diff.values)  # absolute error at each point and time
+avg_error = np.mean(errors)
+p90_error = np.percentile(errors, 90)
+```
+
+- Summarize these along with RMSE.
+- Consider plotting spatial maps of error percentiles.
+
+---
+
+### 4. Bayesian Optimization and Parameter Handling
+
+- Great use of BayesianOptimization with probing default params.
+- You might want to explicitly handle parameters that are only relevant for certain model/downwind configurations to avoid unnecessary parameters.
+- Consider more descriptive variable names for parameters, or grouping related parameters into dicts.
+
+---
+
+### 5. Plotting
+
+- Your contour plots are useful, but could be enhanced with:
+
+  - Consistent color limits (`vmin`, `vmax`) for easier visual comparison.
+  - Adding titles, axis labels, and colorbars with units.
+  - Summarizing errors spatially or temporally as heatmaps.
+  - Plotting average and P90 error maps as you suggested.
+
+---
+
+### 6. Minor Code Improvements
+
+- Avoid repeated calls to `.T` without clear reason; be explicit about dimensions.
+- When concatenating `flow_map` per time step, consider whether `xr.concat` with `dim='time'` is the best approach or if you can create it directly.
+- You can replace some repeated code with loops or comprehensions.
+
+---
+
+### Now, here is a suggested modular rewrite focusing on `build_wfm` and evaluation function, keeping your deficit and model logic intact.
+
+```python
+def build_wfm(params, model, downwind, site, turbine):
+    """
+    Build and return the wake flow model instance based on parameters and configuration.
+    Keeps deficit settings, MODEL and UPSTREAM logic.
+    """
+    # Initialize empty argument dicts
+    def_args = {}
+    turb_args = {}
+    blockage_args = {}
+
+    if downwind:
+        if model == 1:
+            def_keys = ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']
+            def_args = {k: params[k] for k in def_keys}
+            turb_args = {'c': np.array([params[k] for k in ['ch1', 'ch2', 'ch3', 'ch4']])}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            blockage_args = {}
+        else:
+            turb_args = {'c': np.array([params[k] for k in ['ch1', 'ch2', 'ch3', 'ch4']])}
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'],
+                cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'],
+                ceps=params['ceps'],
+                ct2a=ct2a_mom1d,
+                groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel()
+            )
+            wake_deficitModel.WS_key = 'WS_jlk'
+            blockage_args = {}
+    else:
+        # Upstream or non-downwind case
+        blockage_args = {
+            'ss_alpha': params['ss_alpha'],
+            'ss_beta': params['ss_beta'],
+            'r12p': np.array([params['rp1'], params['rp2']]),
+            'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']])
+        }
+        if model == 2:
+            blockage_args['groundModel'] = Mirror()
+        wake_deficitModel = BlondelSuperGaussianDeficit2020()
+        turb_args = {}
+
+    wfm = All2AllIterative(
+        site,
+        turbine,
+        wake_deficitModel=wake_deficitModel,
+        superpositionModel=LinearSum(),
+        deflectionModel=None,
+        turbulenceModel=CrespoHernandez(**turb_args),
+        blockage_deficitModel=SelfSimilarityDeficit2020(**blockage_args)
+    )
+    return wfm
+
+
+def evaluate_rmse(params, model, downwind, site, turbine, full_ws, full_ti, target_x, target_y, all_obs):
+    """
+    Evaluate RMSE between predicted and observed deficits.
+    """
+    wfm = build_wfm(params, model, downwind, site, turbine)
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+    flow_maps = []
+    for tt in range(full_ws.size):
+        fm = sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y), time=[tt])['WS_eff']
+        flow_maps.append(fm)
+    flow_map = xr.concat(flow_maps, dim='time')
+
+    # Calculate predicted deficit consistently: deficit = (free_stream - velocity)/free_stream
+    pred_deficit = (sim_res.WS - flow_map.isel(h=0)) / sim_res.WS
+
+    diff = all_obs - pred_deficit
+
+    # RMSE spatially and temporally
+    rmse = float(np.sqrt((diff ** 2).mean(['x', 'y']).mean('time')))
+    if np.isnan(rmse):
+        return -0.5
+
+    return -rmse
+```
+
+---
+
+### How to use in your optimization loop:
+
+```python
+def evaluate_rmse_wrapper(**kwargs):
+    return evaluate_rmse(kwargs, MODEL, DOWNWIND, site, turbine, full_ws, full_ti, target_x, target_y, all_obs)
+```
+
+Then:
+
+```python
+optimizer = BayesianOptimization(f=evaluate_rmse_wrapper, pbounds=pbounds, random_state=1)
+```
+
+---
+
+### Plotting average and p90 error maps
+
+You can add a function like this after simulation:
+
+```python
+def plot_error_stats(all_obs, pred_deficit, target_x, target_y, fname_prefix):
+    errors = np.abs(all_obs - pred_deficit)
+    avg_error = errors.mean('time')
+    p90_error = errors.quantile(0.9, dim='time')
+
+    fig, axs = plt.subplots(1, 2, figsize=(12, 5))
+    im0 = axs[0].contourf(target_x, target_y, avg_error.T, cmap='viridis')
+    fig.colorbar(im0, ax=axs[0])
+    axs[0].set_title('Average Absolute Error')
+
+    im1 = axs[1].contourf(target_x, target_y, p90_error.T, cmap='viridis')
+    fig.colorbar(im1, ax=axs[1])
+    axs[1].set_title('90th Percentile Absolute Error')
+
+    plt.tight_layout()
+    plt.savefig(f'{fname_prefix}_error_stats.png')
+    plt.close(fig)
+```
+
+Call this after running the final simulation with the best parameters.
+
+---
+
+### Summary
+
+- Modularize model building with a `build_wfm()` function.
+- Consistently handle velocity and deficits.
+- Calculate & plot average and P90 errors.
+- Clean up plotting and evaluation code.
+- Keep all your deficit, MODEL, and UPSTREAM logic intact in the modular function.
+
+If you want, I can help write the full refactored script or help with specific parts like plotting or optimization callbacks. Let me know!

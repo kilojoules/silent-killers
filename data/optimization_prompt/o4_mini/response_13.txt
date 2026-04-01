@@ -1,0 +1,88 @@
+The bottom line is that nothing magic has gone wrong inside HDF5 or h5py – you simply ended up with one “worker” .h5 file that was never valid (zero-length or truncated) and your merge-up code never noticed until it tried to open it at the end.  Because your script doesn’t check each worker file as it arrives (and you’re swallowing worker exceptions in your pool), you only fail when you do:
+
+    with h5py.File(bad_file, 'r')  # <-- OSError: file signature not found
+
+To fix this you need two things:
+
+  1.  Make each worker write files atomically and/or verify immedi­ately  
+      — so you never leave yourself with a half-written HDF5.  
+  2.  In your “join / merge” stage, explicitly test or catch bad files  
+      — and then cleanly bring the whole run down if anything is bad.
+
+Below is a sketch of those two ideas pulled together:
+
+  1.  Atomic writes in each worker  
+      ­Write to a “.tmp” file, flush & close it, then os.replace() it into place.  
+      That guarantees that any file you see in your final folder is either  
+      100% valid or doesn’t exist at all:
+
+        import os, h5py
+
+        def worker(task):
+            out = f"farm_{task.seed}_{task.type}.h5"
+            tmp = out + ".tmp"
+            # 1) create the tmp file
+            with h5py.File(tmp, "w") as f:
+                # write all your datasets, etc...
+                f.create_dataset("result", data=some_numpy_array)
+
+            # 2) do a synchronous filesystem rename
+            #    (atomic on POSIX, so you never end up with a corrupt .h5)
+            os.replace(tmp, out)
+            return out
+
+  2.  Fail fast in the merger  
+      ­Before you even try to open each HDF5, do a sanity check with  
+      h5py.is_hdf5() (or simply wrap the open in a try/except) so you can  
+      immediately log and sys.exit():
+
+        import sys, h5py, logging
+
+        logger = logging.getLogger("merger")
+
+        def merge_all(worker_files, out_file):
+            with h5py.File(out_file, "w") as fout:
+                for fpath in worker_files:
+                    # sanity check
+                    if not h5py.is_hdf5(fpath):
+                        logger.error("Worker file %s is not a valid HDF5!", fpath)
+                        sys.exit(1)
+
+                    # now do your normal merge
+                    try:
+                        with h5py.File(fpath, "r") as fin:
+                            # copy datasets/groups into fout
+                            copy_into(fin, fout)
+                    except OSError as e:
+                        logger.exception("Failed to open %s (corrupt HDF5?).", fpath)
+                        sys.exit(1)
+
+        if __name__ == "__main__":
+            # … spawn your pool or executor …
+            # let exceptions in your pool bubble all the way up
+            # or catch them on .result(), then:
+            merge_all(list_of_outputs, "final_master.h5")
+
+  3.  Propagate worker exceptions  
+      If you’re using multiprocessing.Pool you must _not_ be swallowing  
+      exceptions by calling map/apply without checking the return.  An  
+      easier prescription is to switch to concurrent.futures.ProcessPoolExecutor,  
+      which will automatically re-raise any worker exception in your main  
+      thread:
+
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        with ProcessPoolExecutor(max_workers=10) as exe:
+            futures = [exe.submit(worker, t) for t in tasks]
+            out_files = []
+            for f in as_completed(futures):
+                out_files.append(f.result())   # will raise if worker crashed
+        merge_all(out_files, "final_master.h5")
+
+With this pattern:
+
+  • worker writes are atomic so you can’t get half-written files on disk  
+  • merger checks for a valid HDF5 signature before opening  
+  • exceptions in workers bubble up and kill the run immediately  
+
+you will never silently collect a corrupted “.h5” in your final join and you will get a clean exit with a useful log message the moment something goes wrong.

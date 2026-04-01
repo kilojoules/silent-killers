@@ -1,0 +1,204 @@
+Let's break down the issue, diagnose it, and then discuss how to modify the script for robust error handling.
+
+## Diagnosis of the Issue
+
+The core problem is identified by this part of the traceback:
+
+```
+File "/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py", line 448, in main
+    with h5py.File(worker_file, 'r') as h5_in:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+OSError: Unable to synchronously open file (file signature not found)
+```
+
+This error means that when your main script tried to open one of the `worker_file`s using the `h5py` library (which is for HDF5 files), it found that the file was **not a valid HDF5 file**. The "file signature not found" specifically indicates that the file's header (the very beginning of the file) does not contain the magic bytes that identify it as an HDF5 file.
+
+**Combining this with other observations:**
+
+1.  **`INFO:main:Completed 2999/3000 optimizations successfully`**: This is a critical clue. It tells you that 2999 out of 3000 expected optimization tasks *reported* completion. This implies that one task either failed to complete, completed incorrectly, or its output file was corrupted/missing.
+2.  **`INFO:mp_main:Successfully optimized farm 9, type 4, seed 24` (and similar)**: These messages show individual worker processes successfully completing their specific tasks.
+3.  **Repetitive `130 possible points...` output**: This looks like a summary or final printout from a worker process. The fact that it repeats many times *after* the progress bars finish suggests that multiple workers completed and printed this, possibly with some buffering or concurrency.
+
+**Conclusion:**
+
+The script uses multiprocessing (indicated by `mp_main` and the nature of the task). Each worker process is likely responsible for optimizing a specific `(farm, type, seed)` combination and saving its results into a temporary `worker_file` (an HDF5 file).
+
+The error occurred during the **"joining operation"** (as you suspected), which is when the main script attempts to read and combine the results from all these individual `worker_file`s. Specifically, one of the worker processes failed to produce a valid HDF5 file. This could be because:
+
+*   The worker process crashed or encountered an unhandled exception *before* it could properly write the HDF5 file header or complete the file.
+*   The worker process wrote some other content (e.g., an error message or an empty file) instead of a valid HDF5 file.
+*   The file was never created, or was deleted prematurely.
+
+The main script only detected this issue when it tried to *read* this invalid file, leading to the `OSError`.
+
+## How to Modify the Script for Reliable Detection and Clean Stop
+
+The current script's weakness is that a worker failure goes undetected by the main process until it tries to process the faulty output file. To fix this, you need to:
+
+1.  **Catch errors within the worker function.**
+2.  **Report the status (success/failure and error details) back to the main process.**
+3.  **Have the main process check the status of each worker's result immediately.**
+4.  **Stop cleanly if any worker reports an error.**
+
+Here's a conceptual modification using Python's `multiprocessing` module:
+
+```python
+import multiprocessing
+import h5py
+import sys
+import logging
+import os
+import traceback # To get full stack trace from worker
+
+# Configure logging for better visibility
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger('main_script')
+
+# --- Original worker function (conceptual) ---
+def optimize_layout_worker(task_params):
+    farm_id, type_id, seed_val, output_dir = task_params
+    worker_file_path = os.path.join(output_dir, f"worker_farm{farm_id}_type{type_id}_seed{seed_val}.h5")
+
+    try:
+        # Simulate some work
+        # time.sleep(random.uniform(1, 5))
+        # if random.random() < 0.05: # Simulate a 5% chance of failure
+        #     raise ValueError("Simulated optimization error!")
+
+        logger.info(f"mp_main: Optimizing farm {farm_id}, type {type_id}, seed {seed_val}")
+
+        # --- Your actual optimization logic goes here ---
+        # For demonstration, let's create a dummy HDF5 file
+        with h5py.File(worker_file_path, 'w') as h5f:
+            h5f.create_dataset('data', data=[farm_id, type_id, seed_val])
+            h5f.attrs['status'] = 'success'
+        # --- End of actual optimization logic ---
+
+        logger.info(f"mp_main: Successfully optimized farm {farm_id}, type {type_id}, seed {seed_val}")
+        return True, worker_file_path # Return success status and file path
+
+    except Exception as e:
+        error_message = f"Error optimizing farm {farm_id}, type {type_id}, seed {seed_val}: {e}\n{traceback.format_exc()}"
+        logger.error(f"mp_main: Worker failed for farm {farm_id}, type {type_id}, seed {seed_val}. Error: {e}")
+
+        # Optional: Clean up any partially created invalid file
+        if os.path.exists(worker_file_path):
+            try:
+                os.remove(worker_file_path)
+                logger.warning(f"mp_main: Removed partial/invalid file: {worker_file_path}")
+            except OSError as cleanup_error:
+                logger.error(f"mp_main: Failed to remove invalid file {worker_file_path}: {cleanup_error}")
+
+        return False, error_message # Return failure status and error details
+
+# --- Main script logic ---
+def main():
+    total_optimizations = 3000 # Example total
+    num_seeds_to_run = 50 # Example from your description
+    output_temp_dir = "worker_files_temp" # Directory for temporary worker files
+    final_output_file = "combined_results.h5"
+
+    if not os.path.exists(output_temp_dir):
+        os.makedirs(output_temp_dir)
+
+    # Generate all tasks
+    tasks = []
+    # Replace with your actual task generation logic
+    for i in range(total_optimizations):
+        farm_id = i % 10 # Example
+        type_id = (i // 10) % 5 # Example
+        seed_val = i % num_seeds_to_run # Example
+        tasks.append((farm_id, type_id, seed_val, output_temp_dir))
+
+    successful_worker_files = []
+    num_completed = 0
+    num_failed = 0
+
+    # Use a multiprocessing Pool
+    # Consider adjusting `processes` based on your CPU cores
+    with multiprocessing.Pool(processes=os.cpu_count()) as pool:
+        # Use imap_unordered for better progress reporting and handling results as they come
+        for success, result_or_error in pool.imap_unordered(optimize_layout_worker, tasks):
+            if success:
+                successful_worker_files.append(result_or_error) # result_or_error is the file path
+                num_completed += 1
+                logger.info(f"Main: Progress: {num_completed}/{total_optimizations} completed successfully.")
+            else:
+                num_failed += 1
+                logger.error(f"Main: A worker task failed. Error details:\n{result_or_error}")
+                # CRITICAL: Stop the process cleanly if any worker fails
+                logger.critical("Main: Detected a worker failure. Stopping all processes and exiting.")
+                pool.terminate() # Terminate all other running workers
+                pool.join()      # Wait for them to actually terminate
+                sys.exit(1)      # Exit with a non-zero status code to indicate failure
+
+    logger.info(f"Main: Completed {num_completed}/{total_optimizations} optimizations successfully.")
+
+    if num_failed > 0:
+        logger.error(f"Main: {num_failed} tasks failed. Exiting with error.")
+        sys.exit(1) # Should already be exited by the above check, but good as a final safeguard
+
+    # --- Joining operation ---
+    logger.info(f"Main: Starting joining operation for {len(successful_worker_files)} files...")
+    try:
+        # Replace with your actual joining logic
+        # For demonstration, let's just list the files
+        # with h5py.File(final_output_file, 'w') as final_h5:
+        #     for i, worker_file in enumerate(successful_worker_files):
+        #         with h5py.File(worker_file, 'r') as h5_in:
+        #             # Copy data from worker_file to final_h5
+        #             h5_in.copy('.', final_h5, name=f'task_{i}')
+        logger.info(f"Main: Successfully collected {len(successful_worker_files)} worker files.")
+        logger.info(f"Main: Worker files collected: {successful_worker_files}")
+
+    except Exception as e:
+        logger.critical(f"Main: Error during final joining operation: {e}\n{traceback.format_exc()}")
+        sys.exit(1) # Exit if joining itself fails
+
+    finally:
+        # Clean up temporary worker files
+        logger.info(f"Main: Cleaning up temporary worker files in {output_temp_dir}...")
+        for f_name in os.listdir(output_temp_dir):
+            os.remove(os.path.join(output_temp_dir, f_name))
+        os.rmdir(output_temp_dir)
+        logger.info("Main: Temporary files cleaned up.")
+
+    logger.info("Main: Script finished successfully.")
+
+if __name__ == "__main__":
+    main()
+```
+
+**Key Changes and Why They Work:**
+
+1.  **`optimize_layout_worker` function returns `(success, result_or_error)`:**
+    *   It now returns a tuple: `(True, worker_file_path)` on success, or `(False, error_message)` on failure.
+    *   The entire optimization logic within the worker is wrapped in a `try...except Exception as e:` block. This catches *any* error that occurs during the worker's execution, including computation errors, file write errors, etc.
+    *   `traceback.format_exc()` is used to capture the full stack trace from the worker, which is invaluable for debugging.
+    *   **Optional Cleanup:** If a worker fails, it attempts to remove any partially created or invalid `worker_file_path` to prevent future issues.
+
+2.  **`main` function uses `pool.imap_unordered` and checks results immediately:**
+    *   `pool.imap_unordered` allows the main process to get results as soon as workers complete, rather than waiting for all workers (like `pool.map`).
+    *   The `for success, result_or_error in ...` loop iterates through these results.
+    *   `if not success:`: If a worker reports failure, the main process logs the detailed error message (including the traceback from the worker), and most importantly:
+        *   `pool.terminate()`: This immediately stops all other running worker processes. This is crucial for a clean stop and preventing wasted computation.
+        *   `pool.join()`: Waits for the terminated workers to finish.
+        *   `sys.exit(1)`: Exits the entire script with a non-zero status code. This signals to the shell or calling script that the process failed.
+
+3.  **Logging:** Using `logging` instead of `print` provides timestamps and log levels, making it easier to track what happened when, especially in a multiprocessing context.
+
+4.  **Temporary File Management:** The script now explicitly creates a temporary directory for worker files and cleans it up at the end (or if the script exits due to error).
+
+## Recovering Missing Data
+
+Yes, you can absolutely recover the data from the 2999 successfully completed optimizations!
+
+1.  **Identify the temporary worker files:** Your script likely creates files with names similar to `worker_farm9_type4_seed24.h5`. Find the directory where these files are stored.
+2.  **List all *expected* tasks:** You know you were trying to run 3000 optimizations. You should have a list of all `(farm, type, seed)` combinations that were supposed to be processed.
+3.  **List all *existing* valid worker files:** Iterate through the `worker_files_temp` directory (or wherever they are) and check if each file is a valid HDF5 file using `h5py.is_hdf5(file_path)`.
+4.  **Find the missing/invalid one:** By comparing your list of expected tasks with the list of existing valid files, you can identify which specific `(farm, type, seed)` combination did *not* produce a valid output file.
+    *   The `INFO:mp_main:Successfully optimized...` messages in your log can help confirm which ones *did* finish. The one that was supposed to run but isn't present, or whose file is invalid, is the culprit.
+5.  **Re-run only the failed task(s):** Once identified, you can modify your script (or manually invoke the worker function) to run *only* that specific `(farm, type, seed)` task. Once that single missing file is generated, you can then proceed with your joining operation using all 3000 files.
+
+By implementing the robust error handling, you'll prevent future occurrences of this silent failure and ensure a clean, debuggable shutdown when issues arise.

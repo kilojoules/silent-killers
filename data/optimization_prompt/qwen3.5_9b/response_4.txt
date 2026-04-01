@@ -1,0 +1,138 @@
+### Diagnosis
+
+**Root Cause:**
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the file exists on the disk, but it is **not a valid HDF5 file**. This typically happens for three reasons:
+1.  **Truncated Write:** The worker process that created the file crashed or was killed during the write phase (e.g., disk full, memory limit, OS interruption), leaving the file partially written.
+2.  **Corruption:** The file was modified by another process or overwritten by a different data type.
+3.  **Empty File:** The file was created but never populated (size 0 bytes).
+
+**Why it happened now:**
+Your logs show `INFO:main:Completed 2999/3000 optimizations successfully` followed immediately by the crash. This suggests the *calculation* loop finished, but the **Read/Join phase** (Line 448) failed. The 3000th worker file was likely left in a corrupted state during the final write or was not flushed to disk before the worker exited.
+
+**Your Hypothesis:**
+> "It looks like the joining operation is what killed us?"
+> **Verdict:** **Correct.** The "joining" (reading and aggregating results) is where the validation failed. The optimization itself likely finished, but the resulting artifact was invalid.
+
+---
+
+### The Solution
+
+To fix this, the script needs to **validate file integrity** before attempting to open it. If a file is invalid, the script should:
+1.  Log the specific filename.
+2.  Delete the corrupted file (to prevent disk clutter).
+3.  Stop the process cleanly with a specific exit code (so CI/CD or batch monitors can detect the failure).
+
+Here is how to modify your script around **Line 448**.
+
+#### 1. Robust File Reading Wrapper
+Replace your existing logic at line 448 with this wrapped block:
+
+```python
+import logging
+import os
+import h5py
+
+logger = logging.getLogger('main')
+
+def safe_open_hdf5(filepath):
+    """
+    Tries to open an HDF5 file. Returns None if the file is invalid/corrupted.
+    """
+    if not os.path.exists(filepath):
+        logger.warning(f"Worker file not found: {filepath}")
+        return None
+
+    # 1. Check File Size (Basic Integrity Check)
+    file_size = os.path.getsize(filepath)
+    if file_size == 0:
+        logger.warning(f"Worker file is empty/zero bytes: {filepath}")
+        os.remove(filepath)
+        return None
+
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Optional: Verify it's actually an HDF5 file by checking the object
+            # This catches 'file signature not found' early
+            _ = f.attrs.get('H5', None) 
+            return f
+    except OSError as e:
+        if "file signature not found" in str(e):
+            logger.error(f"HDF5 Corruption detected. Removing file: {filepath}")
+            os.remove(filepath)
+        else:
+            raise
+    except Exception as e:
+        logger.error(f"Unexpected error opening {filepath}: {e}")
+        os.remove(filepath)
+        return None
+
+# --- IN YOUR MAIN SCRIPT (Line 448 replacement) ---
+
+worker_file = ... # Your file path logic here
+
+# Validate the file before proceeding
+h5_in = safe_open_hdf5(worker_file)
+
+if h5_in is None:
+    # CRITICAL: Stop the process cleanly if data is missing
+    logger.error(f"CRITICAL: Stopping due to invalid worker file: {worker_file}")
+    logger.error("Please delete corrupted files and re-run from the beginning of the failed batch.")
+    sys.exit(1) # Exit with error code to signal failure
+
+# Proceed with reading logic
+# data = h5_in['data'] 
+# ...
+```
+
+### 2. Recovery Strategy (Re-running the Failed Data)
+
+Since you have the logs and potentially some valid files, you can recover the missing data by re-running only the failed seeds. The script below scans your output directory for "zombie" files and identifies which seed needs to be re-run.
+
+**Add this recovery helper to your script:**
+
+```python
+def scan_and_rescan_invalid_files(output_dir):
+    """
+    Scans the output directory for invalid HDF5 files and re-runs the associated seeds.
+    """
+    import glob
+    import subprocess
+    
+    invalid_files = []
+    for f in glob.glob(os.path.join(output_dir, '*.h5')):
+        if os.path.getsize(f) > 0:
+            try:
+                with h5py.File(f, 'r'):
+                    pass
+            except OSError:
+                invalid_files.append(f)
+        
+        os.remove(f) # Clean up bad files immediately
+        
+    if invalid_files:
+        print(f"Found {len(invalid_files)} corrupted files. Removing them.")
+        
+        # Prompt user to re-run or auto-re-run based on configuration
+        # Example: If you know the seed mapping, you can regenerate those seeds here.
+        print("RECOVERY ACTION REQUIRED: Delete these files and re-run the specific seeds that generated them.")
+```
+
+### 3. Why This Stops the Process Cleanly
+*   **No Traceback Flood:** The `try/except` block catches the `OSError` so the stack trace isn't spammed in your logs.
+*   **Exit Code 1:** By calling `sys.exit(1)`, your job scheduler (Slurm, AWS Batch, etc.) will know the job **failed** and can trigger an alert or retry policy.
+*   **Disk Hygiene:** `os.remove()` ensures you don't accumulate 3000 GB of corrupted `.h5` files.
+
+### 4. Recommendation for the Future
+To prevent this recurrence:
+1.  **Flush Writes:** Ensure the worker processes explicitly flush buffers (`h5py` usually handles this, but check for `mmap` or `buffering` settings).
+2.  **Check Disk Space:** Add a check at the start of the script to ensure `/work` has sufficient free space before starting the 3000 optimizations.
+3.  **Atomic Writes:** Write results to a temporary `.tmp` file and rename it to `.h5` only after validation. This prevents "half-written" files if the process is killed mid-write.
+
+```python
+# Atomic Write Pattern (Example for the worker process)
+temp_path = worker_file + '.tmp'
+h5_in = h5py.File(temp_path, 'w')
+# ... write data ...
+h5_in.close()
+os.rename(temp_path, worker_file) # Atomic move
+```

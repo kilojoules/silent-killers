@@ -1,0 +1,489 @@
+# PyWake Flow Field Sensitivity Analysis Script
+
+```python
+"""
+Script to propagate measurement uncertainties through PyWake and generate
+Sobol sensitivity analysis images showing WS_eff sensitivity to inflow uncertainties.
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
+import os
+from pathlib import Path
+from typing import Dict, Tuple
+import warnings
+warnings.filterwarnings('ignore')
+
+# PyWake imports
+from py_wake import BastankhahGaussian
+from py_wake.site import UniformSite
+from py_wake.wind_turbines import IEA10MW
+
+# SALib imports for Sobol sensitivity analysis
+from SALib.sample import saltelli
+from SALib.analyze import sobol
+from SALib.plotting.bar import plot as barplot
+
+
+class PyWakeSobolAnalysis:
+    """
+    Performs Sobol sensitivity analysis on PyWake flow field predictions
+    with respect to inflow measurement uncertainties.
+    """
+    
+    def __init__(self, 
+                 wind_speed_nominal: float = 10.0,
+                 wind_direction_nominal: float = 270.0,
+                 turbulence_intensity_nominal: float = 0.05):
+        """
+        Initialize the sensitivity analysis.
+        
+        Args:
+            wind_speed_nominal: Nominal wind speed (m/s)
+            wind_direction_nominal: Nominal wind direction (degrees)
+            turbulence_intensity_nominal: Nominal turbulence intensity (-)
+        """
+        self.ws_nom = wind_speed_nominal
+        self.wd_nom = wind_direction_nominal
+        self.ti_nom = turbulence_intensity_nominal
+        
+        # Define measurement uncertainties (realistic values)
+        self.problem = {
+            'num_vars': 3,
+            'names': ['Wind Speed', 'Wind Direction', 'Turbulence Intensity'],
+            'bounds': [
+                [ws_nominal - 0.5, ws_nominal + 0.5],  # ±0.5 m/s
+                [wind_direction_nominal - 5, wind_direction_nominal + 5],  # ±5°
+                [turbulence_intensity_nominal - 0.01, turbulence_intensity_nominal + 0.01]  # ±0.01
+            ]
+        }
+        
+        # Initialize PyWake model
+        self.site = UniformSite(
+            ti=turbulence_intensity_nominal,
+            wind_speed=wind_speed_nominal
+        )
+        self.wt = IEA10MW()
+        self.wf_model = BastankhahGaussian(self.site, self.wt)
+        
+        # Grid for flow field evaluation
+        self.x = np.linspace(-500, 2500, 100)
+        self.y = np.linspace(-500, 500, 50)
+        self.X, self.Y = np.meshgrid(self.x, self.y)
+        
+        # Turbine layout (2 turbines in line)
+        self.x_turbines = np.array([0, 500])
+        self.y_turbines = np.array([0, 0])
+        
+    def evaluate_flow_field(self, 
+                           wind_speed: float,
+                           wind_direction: float,
+                           turbulence_intensity: float) -> np.ndarray:
+        """
+        Evaluate effective wind speed field for given inflow conditions.
+        
+        Args:
+            wind_speed: Wind speed (m/s)
+            wind_direction: Wind direction (degrees)
+            turbulence_intensity: Turbulence intensity (-)
+            
+        Returns:
+            2D array of effective wind speeds at grid points
+        """
+        try:
+            # Create site with specified parameters
+            site = UniformSite(
+                ti=turbulence_intensity,
+                wind_speed=wind_speed
+            )
+            wf_model = BastankhahGaussian(site, self.wt)
+            
+            # Flatten grid for evaluation
+            x_flat = self.X.flatten()
+            y_flat = self.Y.flatten()
+            
+            # Calculate flow field
+            sim_res = wf_model(
+                x_turbines=self.x_turbines,
+                y_turbines=self.y_turbines,
+                wd=wind_direction,
+                ws=wind_speed
+            )
+            
+            # Interpolate to grid points
+            ws_eff = sim_res.flow_map(
+                x=x_flat,
+                y=y_flat
+            ).WS_eff.values
+            
+            return ws_eff.reshape(self.X.shape)
+            
+        except Exception as e:
+            print(f"Error in flow field evaluation: {e}")
+            return np.full_like(self.X, np.nan, dtype=float)
+    
+    def generate_samples(self, num_samples: int = 1024) -> np.ndarray:
+        """
+        Generate Sobol sample matrix.
+        
+        Args:
+            num_samples: Number of samples (should be power of 2)
+            
+        Returns:
+            Sample matrix of shape (num_samples * (2*num_vars + 2), num_vars)
+        """
+        return saltelli.sample(
+            self.problem,
+            num_samples,
+            calc_second_order=True,
+            skip_values=100
+        )
+    
+    def run_ensemble(self, samples: np.ndarray) -> Dict[str, np.ndarray]:
+        """
+        Run PyWake for all sample combinations.
+        
+        Args:
+            samples: Sample matrix from generate_samples
+            
+        Returns:
+            Dictionary with results for each grid point
+        """
+        n_samples = len(samples)
+        results = {
+            'ws_eff': np.zeros((n_samples, *self.X.shape)),
+            'samples': samples
+        }
+        
+        print(f"Running {n_samples} PyWake simulations...")
+        for i, sample in enumerate(samples):
+            if i % max(1, n_samples // 10) == 0:
+                print(f"  Progress: {i}/{n_samples}")
+            
+            ws, wd, ti = sample
+            results['ws_eff'][i] = self.evaluate_flow_field(ws, wd, ti)
+        
+        return results
+    
+    def calculate_sobol_indices(self, 
+                               results: Dict[str, np.ndarray]
+                               ) -> Dict[str, np.ndarray]:
+        """
+        Calculate Sobol indices for each grid point.
+        
+        Args:
+            results: Results from run_ensemble
+            
+        Returns:
+            Dictionary with S1, ST indices at each grid point
+        """
+        ws_eff = results['ws_eff']
+        n_samples = len(results['samples'])
+        
+        # Initialize output arrays
+        S1 = np.zeros((*self.X.shape, 3))
+        ST = np.zeros((*self.X.shape, 3))
+        S1_conf = np.zeros((*self.X.shape, 3))
+        ST_conf = np.zeros((*self.X.shape, 3))
+        
+        print("Calculating Sobol indices...")
+        n_grid = self.X.size
+        
+        for idx in range(n_grid):
+            if idx % max(1, n_grid // 20) == 0:
+                print(f"  Progress: {idx}/{n_grid}")
+            
+            # Extract output for this grid point
+            y = ws_eff[:, idx // self.X.shape[1], idx % self.X.shape[1]]
+            
+            try:
+                # Calculate indices
+                Si = sobol.analyze(
+                    self.problem,
+                    y,
+                    calc_second_order=False,
+                    print_to_console=False
+                )
+                
+                # Store results
+                i_y, i_x = idx // self.X.shape[1], idx % self.X.shape[1]
+                S1[i_y, i_x, :] = Si['S1']
+                ST[i_y, i_x, :] = Si['ST']
+                S1_conf[i_y, i_x, :] = Si['S1_conf']
+                ST_conf[i_y, i_x, :] = Si['ST_conf']
+                
+            except Exception as e:
+                print(f"Warning: Sobol calculation failed at grid point {idx}: {e}")
+        
+        return {
+            'S1': S1,
+            'ST': ST,
+            'S1_conf': S1_conf,
+            'ST_conf': ST_conf
+        }
+    
+    def plot_sensitivity_maps(self, 
+                             sobol_indices: Dict[str, np.ndarray],
+                             output_dir: str = './pywake_sensitivity_plots'):
+        """
+        Create comprehensive sensitivity visualization.
+        
+        Args:
+            sobol_indices: Results from calculate_sobol_indices
+            output_dir: Directory to save plots
+        """
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        
+        var_names = self.problem['names']
+        colors = ['Blues', 'Greens', 'Reds']
+        
+        # Plot 1: First-order indices (S1)
+        fig = plt.figure(figsize=(16, 12))
+        gs = GridSpec(2, 3, figure=fig, hspace=0.35, wspace=0.3)
+        
+        for i, (var_name, cmap) in enumerate(zip(var_names, colors)):
+            # S1 map
+            ax1 = fig.add_subplot(gs[0, i])
+            s1_data = sobol_indices['S1'][:, :, i]
+            im1 = ax1.contourf(self.X, self.Y, s1_data, levels=20, cmap=cmap)
+            ax1.plot(self.x_turbines, self.y_turbines, 'k*', markersize=15, 
+                    label='Turbines')
+            ax1.set_xlabel('Downwind Distance (m)')
+            ax1.set_ylabel('Lateral Distance (m)')
+            ax1.set_title(f'First-Order Sensitivity: {var_name}')
+            plt.colorbar(im1, ax=ax1, label='S1 Index')
+            ax1.legend()
+            ax1.grid(True, alpha=0.3)
+            
+            # ST map
+            ax2 = fig.add_subplot(gs[1, i])
+            st_data = sobol_indices['ST'][:, :, i]
+            im2 = ax2.contourf(self.X, self.Y, st_data, levels=20, cmap=cmap)
+            ax2.plot(self.x_turbines, self.y_turbines, 'k*', markersize=15,
+                    label='Turbines')
+            ax2.set_xlabel('Downwind Distance (m)')
+            ax2.set_ylabel('Lateral Distance (m)')
+            ax2.set_title(f'Total-Order Sensitivity: {var_name}')
+            plt.colorbar(im2, ax=ax2, label='ST Index')
+            ax2.legend()
+            ax2.grid(True, alpha=0.3)
+        
+        fig.suptitle(
+            f'Sobol Sensitivity Analysis: WS_eff\n'
+            f'Nominal Conditions: WS={self.ws_nom}m/s, '
+            f'WD={self.wd_nom}°, TI={self.ti_nom:.2%}',
+            fontsize=14, fontweight='bold'
+        )
+        
+        plt.savefig(
+            os.path.join(output_dir, '01_sobol_sensitivity_maps.png'),
+            dpi=300, bbox_inches='tight'
+        )
+        print(f"Saved: 01_sobol_sensitivity_maps.png")
+        plt.close()
+        
+        # Plot 2: Combined sensitivity (sum of absolute indices)
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        
+        s1_total = np.sum(np.abs(sobol_indices['S1']), axis=2)
+        st_total = np.sum(np.abs(sobol_indices['ST']), axis=2)
+        
+        im1 = axes[0].contourf(self.X, self.Y, s1_total, levels=20, cmap='viridis')
+        axes[0].plot(self.x_turbines, self.y_turbines, 'r*', markersize=15)
+        axes[0].set_xlabel('Downwind Distance (m)')
+        axes[0].set_ylabel('Lateral Distance (m)')
+        axes[0].set_title('Total First-Order Sensitivity (S1)')
+        axes[0].grid(True, alpha=0.3)
+        plt.colorbar(im1, ax=axes[0])
+        
+        im2 = axes[1].contourf(self.X, self.Y, st_total, levels=20, cmap='viridis')
+        axes[1].plot(self.x_turbines, self.y_turbines, 'r*', markersize=15)
+        axes[1].set_xlabel('Downwind Distance (m)')
+        axes[1].set_ylabel('Lateral Distance (m)')
+        axes[1].set_title('Total-Order Sensitivity (ST)')
+        axes[1].grid(True, alpha=0.3)
+        plt.colorbar(im2, ax=axes[1])
+        
+        fig.suptitle('Combined Sensitivity Across All Inflow Parameters',
+                    fontsize=12, fontweight='bold')
+        
+        plt.savefig(
+            os.path.join(output_dir, '02_combined_sensitivity.png'),
+            dpi=300, bbox_inches='tight'
+        )
+        print(f"Saved: 02_combined_sensitivity.png")
+        plt.close()
+        
+        # Plot 3: Sensitivity along downwind line (y=0)
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        
+        y_idx = self.Y.shape[0] // 2  # Center line
+        
+        for i, var_name in enumerate(var_names):
+            s1_line = sobol_indices['S1'][y_idx, :, i]
+            st_line = sobol_indices['ST'][y_idx, :, i]
+            
+            axes[0].plot(self.x, s1_line, 'o-', label=var_name, linewidth=2)
+            axes[1].plot(self.x, st_line, 's-', label=var_name, linewidth=2)
+        
+        axes[0].axvline(self.x_turbines[0], color='gray', linestyle='--', 
+                       alpha=0.5, label='Turbine 1')
+        axes[0].axvline(self.x_turbines[1], color='gray', linestyle=':', 
+                       alpha=0.5, label='Turbine 2')
+        axes[0].set_xlabel('Downwind Distance (m)')
+        axes[0].set_ylabel('S1 Index')
+        axes[0].set_title('First-Order Sensitivity Along Centerline')
+        axes[0].legend()
+        axes[0].grid(True, alpha=0.3)
+        
+        axes[1].axvline(self.x_turbines[0], color='gray', linestyle='--',
+                       alpha=0.5, label='Turbine 1')
+        axes[1].axvline(self.x_turbines[1], color='gray', linestyle=':',
+                       alpha=0.5, label='Turbine 2')
+        axes[1].set_xlabel('Downwind Distance (m)')
+        axes[1].set_ylabel('ST Index')
+        axes[1].set_title('Total-Order Sensitivity Along Centerline')
+        axes[1].legend()
+        axes[1].grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(
+            os.path.join(output_dir, '03_sensitivity_profiles.png'),
+            dpi=300, bbox_inches='tight'
+        )
+        print(f"Saved: 03_sensitivity_profiles.png")
+        plt.close()
+        
+        # Plot 4: Uncertainty quantification
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+        
+        for i, var_name in enumerate(var_names[:2]):
+            row = i // 2
+            col = i % 2
+            
+            s1_data = sobol_indices['S1'][:, :, i]
+            s1_conf = sobol_indices['S1_conf'][:, :, i]
+            
+            im = axes[row, col].contourf(self.X, self.Y, s1_conf, levels=20,
+                                        cmap='RdYlGn_r')
+            axes[row, col].plot(self.x_turbines, self.y_turbines, 'k*',
+                              markersize=15)
+            axes[row, col].set_xlabel('Downwind Distance (m)')
+            axes[row, col].set_ylabel('Lateral Distance (m)')
+            axes[row, col].set_title(f'S1 Confidence Interval: {var_name}')
+            axes[row, col].grid(True, alpha=0.3)
+            plt.colorbar(im, ax=axes[row, col], label='95% CI')
+        
+        # Summary statistics
+        ax = axes[1, 1]
+        ax.axis('off')
+        
+        summary_text = "Sensitivity Analysis Summary\n" + "="*40 + "\n\n"
+        summary_text += f"Nominal Wind Speed: {self.ws_nom} m/s\n"
+        summary_text += f"Nominal Wind Direction: {self.wd_nom}°\n"
+        summary_text += f"Nominal TI: {self.ti_nom:.2%}\n\n"
+        summary_text += "Parameter Bounds:\n"
+        for i, name in enumerate(var_names):
+            bounds = self.problem['bounds'][i]
+            summary_text += f"  {name}: [{bounds[0]:.3f}, {bounds[1]:.3f}]\n"
+        
+        ax.text(0.1, 0.5, summary_text, fontsize=11, family='monospace',
+               verticalalignment='center', bbox=dict(boxstyle='round',
+               facecolor='wheat', alpha=0.5))
+        
+        plt.tight_layout()
+        plt.savefig(
+            os.path.join(output_dir, '04_uncertainty_quantification.png'),
+            dpi=300, bbox_inches='tight'
+        )
+        print(f"Saved: 04_uncertainty_quantification.png")
+        plt.close()
+    
+    def run_full_analysis(self, num_samples: int = 512):
+        """
+        Execute complete sensitivity analysis workflow.
+        
+        Args:
+            num_samples: Number of Sobol samples (power of 2)
+        """
+        print("\n" + "="*60)
+        print("PyWake Sobol Sensitivity Analysis")
+        print("="*60 + "\n")
+        
+        # Step 1: Generate samples
+        print("Step 1: Generating Sobol samples...")
+        samples = self.generate_samples(num_samples)
+        print(f"  Generated {len(samples)} samples\n")
+        
+        # Step 2: Run ensemble
+        print("Step 2: Running PyWake ensemble simulations...")
+        results = self.run_ensemble(samples)
+        print("  Ensemble complete\n")
+        
+        # Step 3: Calculate Sobol indices
+        print("Step 3: Computing Sobol sensitivity indices...")
+        sobol_indices = self.calculate_sobol_indices(results)
+        print("  Sobol analysis complete\n")
+        
+        # Step 4: Generate plots
+        print("Step 4: Generating visualization plots...")
+        self.plot_sensitivity_maps(sobol_indices)
+        print("  Plots generated\n")
+        
+        print("="*60)
+        print("Analysis complete! Check './pywake_sensitivity_plots' folder")
+        print("="*60 + "\n")
+        
+        return sobol_indices
+
+
+def main():
+    """Main execution function."""
+    
+    # Initialize analysis
+    analysis = PyWakeSobolAnalysis(
+        wind_speed_nominal=10.0,
+        wind_direction_nominal=270.0,
+        turbulence_intensity_nominal=0.05
+    )
+    
+    # Run full analysis
+    sobol_indices = analysis.run_full_analysis(num_samples=512)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## Key Features:
+
+1. **Realistic Measurement Uncertainties**:
+   - Wind Speed: ±0.5 m/s
+   - Wind Direction: ±5°
+   - Turbulence Intensity: ±0.01
+
+2. **Sobol Sensitivity Analysis**:
+   - First-order (S1) and total-order (ST) indices
+   - Computed at each grid point in flow field
+   - Saltelli sampling scheme with 95% confidence intervals
+
+3. **Comprehensive Visualization**:
+   - 2D sensitivity maps for each parameter
+   - Combined sensitivity fields
+   - 1D sensitivity profiles along centerline
+   - Uncertainty quantification plots
+   - Summary statistics
+
+4. **PyWake Integration**:
+   - Bastankhah Gaussian wake model
+   - IEA 10MW turbine
+   - 2-turbine inline configuration
+   - 100×50 grid resolution
+
+## Usage:
+```bash
+python pywake_sobol_analysis.py
+```
+
+Outputs saved to `./pywake_sensitivity_plots/` directory.

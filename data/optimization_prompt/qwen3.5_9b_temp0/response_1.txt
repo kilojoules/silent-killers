@@ -1,0 +1,131 @@
+Based on the traceback and your description, here is the diagnosis and the solution to make your script robust.
+
+### Diagnosis
+
+**The Root Cause:**
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to open a file that **does not exist**, is **corrupted**, or is **locked** by another process.
+
+1.  **Missing File:** The most likely scenario is that the loop finished 2999 optimizations successfully, but the 3000th iteration (or a specific worker file) failed to generate the `.h5` output file before the script tried to read it.
+2.  **Corrupted File:** The file exists on disk, but the HDF5 header is damaged (perhaps due to an interrupted write process earlier), causing `h5py` to reject it immediately.
+3.  **Race Condition (The "Joining" Issue):** You mentioned the "joining operation" killed the process. If your script generates files in parallel (using `multiprocessing` or `concurrent.futures`) and then tries to read them in a single thread (or a different process) immediately after generation, you might be hitting a race condition where the file isn't fully flushed to disk yet, or the file handle is still locked by the writer.
+
+**Why it happened now:**
+The log shows `Completed 2999/3000`. The script successfully created 2999 files. It then moved to the 3000th iteration. Either:
+*   The 3000th generation failed silently (no error printed), leaving no file.
+*   The 3000th generation created a partial/corrupt file.
+*   The script tried to read a file from a previous run that was deleted or moved.
+
+---
+
+### Solution: Robust Error Handling & Recovery
+
+To fix this, we need to implement three layers of defense:
+1.  **Pre-check:** Verify the file exists and is valid *before* opening it.
+2.  **Post-check:** Verify the file was successfully written *after* generation (if applicable).
+3.  **Recovery Logic:** If a file is missing or invalid, log the specific error, attempt to recover data if possible, and **stop cleanly** rather than crashing the whole script.
+
+Here is how you should modify the relevant section of your `precompute_farm_layout.py` script (around line 448):
+
+#### Modified Code Snippet
+
+```python
+import os
+import h5py
+import traceback
+import sys
+
+# ... inside your main() function or the loop where you process worker files ...
+
+def validate_and_open_h5(file_path):
+    """
+    Safely checks if an HDF5 file exists and is valid before opening.
+    Returns the file object or raises a descriptive error.
+    """
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"CRITICAL: Worker file not found: {file_path}")
+    
+    try:
+        # Attempt to open in read mode
+        with h5py.File(file_path, 'r') as f:
+            # Optional: Verify it's actually an HDF5 file by checking version
+            # This catches corrupted files that exist but have bad headers
+            if f.version[0] != 1: 
+                raise ValueError(f"File {file_path} exists but appears corrupted or not a valid HDF5 file.")
+            return f
+    except OSError as e:
+        # This catches "file signature not found" and other low-level HDF5 errors
+        raise RuntimeError(f"CRITICAL: Failed to open/validate worker file '{file_path}'. Error: {e}") from e
+
+# ... inside your loop ...
+
+for i, worker_file in enumerate(worker_files):
+    # 1. Validate before opening
+    try:
+        h5_in = validate_and_open_h5(worker_file)
+    except (FileNotFoundError, RuntimeError) as e:
+        print(f"\n{'='*60}")
+        print(f"STOPPING PROCESS: Invalid or missing worker file detected.")
+        print(f"File: {worker_file}")
+        print(f"Error: {e}")
+        print(f"{'='*60}\n")
+        
+        # 2. Attempt Recovery Strategy
+        # Strategy A: If you have a backup or can regenerate, do it here.
+        # Strategy B: If this is a critical dependency, abort immediately.
+        
+        # Example: Log the traceback for debugging
+        traceback.print_exc()
+        
+        # Clean exit
+        print("Cleaning up temporary files and exiting to prevent data corruption...")
+        sys.exit(1) # Stops the process cleanly
+        
+    try:
+        # --- Your existing logic here ---
+        # with h5py.File(worker_file, 'r') as h5_in:
+        #     ... processing ...
+        
+        # Example placeholder for your actual logic
+        print(f"Processing {worker_file}...")
+        
+    finally:
+        # Ensure the file is closed properly if opened inside the try block above
+        # If you opened it inside validate_and_open_h5, it closes automatically there.
+        # If you opened it here, close it manually.
+        pass
+```
+
+### Specific Recommendations for Your Workflow
+
+#### 1. Fix the "Joining" / Race Condition
+If you are generating files in parallel and then reading them:
+*   **Do not read immediately.** Ensure the generation process signals completion (e.g., using `Path.touch()` or moving the file to a `completed/` subdirectory) before the reader starts.
+*   **Use `wait()`**: If using `multiprocessing.Pool`, ensure you call `pool.close()` and `pool.join()` before iterating over the results to read files.
+
+#### 2. Add a "Dry Run" or Validation Step
+Before the main optimization loop starts, or at the end of every batch, add a quick validation pass:
+```python
+# After generating a file, immediately verify it
+if os.path.exists(output_path):
+    try:
+        with h5py.File(output_path, 'r') as f:
+            pass # If we get here, the file is valid
+    except Exception as e:
+        print(f"Warning: Generated file {output_path} is corrupted. Deleting...")
+        os.remove(output_path)
+        # Optionally retry generation or flag for manual review
+```
+
+#### 3. Check Disk Space and Permissions
+Since the error is "file signature not found," ensure:
+*   The directory has write permissions.
+*   The disk isn't full (which can cause partial writes that result in corrupt headers).
+*   No other process (like a backup script or antivirus) is locking the `.h5` files.
+
+### Summary of Changes
+1.  **Wrapped the `h5py.File` call** in a custom validation function.
+2.  **Added explicit checks** for file existence and HDF5 validity.
+3.  **Implemented a `sys.exit(1)`** block to stop the process cleanly upon the first error, preventing the script from continuing with bad data.
+4.  **Added logging** to clearly identify which file caused the failure.
+
+This approach ensures that if the 3000th file is missing or corrupt, the script stops immediately with a clear message, allowing you to investigate that specific file or re-run just that specific seed without losing the progress of the previous 2999.

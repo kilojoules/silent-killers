@@ -1,0 +1,188 @@
+### Review & Suggestions
+
+#### **Your Current Approach**
+
+- **Strengths**:
+    - You are using `bayes_opt` for hyperparameter tuning, which is good for expensive evaluations.
+    - You handle both `MODEL` and `DOWNWIND` logic and keep settings for all model options.
+    - You interpolate and align data reasonably.
+    - The plotting/animation for convergence and bar plots is a nice touch for monitoring.
+
+- **Weaknesses / Suggestions**:
+    - The code is very long and procedural, with lots of repeated logic for instantiating the wind farm model (`wfm`). 
+    - The logic for building the models and arguments is spread and duplicated between optimization, evaluation, and final simulation.
+    - Flow field plotting is currently just a single set of contour maps per timestep; it would be better to summarize the prediction error (mean, p90, etc.) as you suggested.
+    - The deficit vs velocity sign/interpretation is easy to mess up and could use more explicit handling.
+    - The code is somewhat hard to read and debug due to the way all logic is inline.
+
+---
+
+## **Recommended Modularization**
+
+Let’s **modularize** the instantiation logic and improve the error reporting. Below is a refactored approach, focusing on:
+
+1. **Centralized WFM Instantiation** (with all relevant logic).
+2. **Explicit Deficit/Velocity Handling**.
+3. **Error Reporting Helper**.
+4. **Cleaner Main Loop**.
+
+---
+
+### 1. Helper: **Build Wind Farm Model**
+
+```python
+def build_wfm(params, model=1, downwind=True):
+    # Handle default argument dictionaries
+    site = Hornsrev1Site()
+    turbine = DTU10MW()
+    wake_deficitModel = None
+    blockage_deficitModel = None
+    superpositionModel = LinearSum()
+    deflectionModel = None
+    turbulenceModel = None
+    
+    if downwind:
+        if model == 1:
+            def_args = {k: params[k] for k in ['a_s', 'b_s', 'c_s', 'b_f', 'c_f']}
+            wake_deficitModel = BlondelSuperGaussianDeficit2020(**def_args)
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+        else:
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'], cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'], ceps=params['ceps'],
+                ct2a=ct2a_mom1d, groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel())
+            wake_deficitModel.WS_key = 'WS_jlk'
+            turb_args = {'c': np.array([params['ch1'], params['ch2'], params['ch3'], params['ch4']])}
+        blockage_deficitModel = SelfSimilarityDeficit2020(groundModel=Mirror())
+        turbulenceModel = CrespoHernandez(**turb_args)
+    else:
+        if model == 1:
+            wake_deficitModel = BlondelSuperGaussianDeficit2020()
+        else:
+            wake_deficitModel = TurboGaussianDeficit(
+                A=params['A'], cTI=[params['cti1'], params['cti2']],
+                ctlim=params['ctlim'], ceps=params['ceps'],
+                ct2a=ct2a_mom1d, groundModel=Mirror(),
+                rotorAvgModel=GaussianOverlapAvgModel())
+            wake_deficitModel.WS_key = 'WS_jlk'
+        turb_args = {}
+        turbulenceModel = CrespoHernandez(**turb_args)
+        # Blockage model with parameters
+        blockage_args = {
+            'ss_alpha': params['ss_alpha'],
+            'ss_beta': params['ss_beta'],
+            'r12p': np.array([params['rp1'], params['rp2']]),
+            'ngp': np.array([params['ng1'], params['ng2'], params['ng3'], params['ng4']]),
+            'groundModel': Mirror() if model == 2 else None
+        }
+        blockage_deficitModel = SelfSimilarityDeficit2020(**blockage_args)
+    
+    wfm = All2AllIterative(site, turbine,
+        wake_deficitModel=wake_deficitModel,
+        superpositionModel=superpositionModel,
+        deflectionModel=deflectionModel,
+        turbulenceModel=turbulenceModel,
+        blockage_deficitModel=blockage_deficitModel
+    )
+    return wfm
+```
+
+---
+
+### 2. Helper: **Compute Error Metrics**
+
+```python
+def compute_errors(sim_res, obs_values, target_x, target_y):
+    # Returns dict with per-timestep mean, p90, etc.
+    n_times = sim_res.time.size
+    errors = []
+    for t in range(n_times):
+        pred = (sim_res.isel(time=t, wt=0).WS - sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y), time=[t])['WS_eff'].isel(h=0)) / sim_res.isel(time=t, wt=0).WS
+        obs = obs_values.isel(time=t)
+        diff = obs - pred
+        errors.append(diff.values.flatten())
+    errors = np.array(errors)  # shape: (n_times, x*y)
+    mean_rmse = np.sqrt(np.mean(errors**2))
+    p90_rmse = np.percentile(np.sqrt(np.mean(errors**2, axis=1)), 90)
+    return {
+        'mean_rmse': mean_rmse,
+        'p90_rmse': p90_rmse,
+        'errors': errors
+    }
+```
+
+---
+
+### 3. **Refactor your objective function** to use the above:
+
+```python
+def evaluate_rmse(**params):
+    wfm = build_wfm(params, model=MODEL, downwind=DOWNWIND)
+    sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+    # Compute predicted deficits (as above)
+    n_times = sim_res.time.size
+    total_rmse = 0
+    for t in range(n_times):
+        pred = (sim_res.isel(time=t, wt=0).WS - sim_res.flow_map(HorizontalGrid(x=target_x, y=target_y), time=[t])['WS_eff'].isel(h=0)) / sim_res.isel(time=t, wt=0).WS
+        obs = all_obs.isel(time=t)
+        diff = obs - pred
+        rmse = np.sqrt(np.mean(diff.values**2))
+        total_rmse += rmse
+    mean_rmse = total_rmse / n_times
+    if np.isnan(mean_rmse): return -0.5
+    return -mean_rmse
+```
+
+---
+
+### 4. **Downstream: Use the same helpers for final plots**
+
+```python
+wfm = build_wfm(best_params, model=MODEL, downwind=DOWNWIND)
+sim_res = wfm([0], [0], ws=full_ws, TI=full_ti, wd=[270] * full_ti.size, time=True)
+
+metrics = compute_errors(sim_res, all_obs, target_x, target_y)
+print(f"Mean RMSE: {metrics['mean_rmse']}")
+print(f"P90 RMSE: {metrics['p90_rmse']}")
+```
+
+---
+
+### 5. **Flow Field Plots**
+
+You may want to update your plotting to show spatial distribution of error (e.g., mean or P90 error at each grid point), or histograms of errors.
+
+For example:
+```python
+# Mean error field over all time steps
+mean_error_field = np.mean(metrics['errors'], axis=0).reshape(len(target_x), len(target_y))
+plt.figure()
+plt.contourf(target_x, target_y, mean_error_field)
+plt.title('Mean Error Field')
+plt.colorbar()
+plt.savefig('mean_error_field.png')
+```
+Or plot the distribution:
+```python
+plt.figure()
+plt.hist(metrics['errors'].flatten(), bins=50)
+plt.title('Distribution of Prediction Errors')
+plt.xlabel('Error')
+plt.ylabel('Count')
+plt.savefig('error_histogram.png')
+```
+
+---
+
+## **Summary**
+
+- **Modularize** instantiation of wind farm models using a function, handling all `MODEL` and `DOWNWIND` logic in one place.
+- Use a helper function for **error metric calculation** (mean, p90, etc.).
+- This keeps your code DRY, easy to maintain, and easy to extend.
+- Refactor your main loop and plotting to use these helpers.
+- For flow field reporting, **summarize error fields** using mean/P90 or similar, and/or spatial visualization.
+
+---
+
+**Let me know if you want a full, copy-pasteable refactor script or specific function signatures for your current workflow!**

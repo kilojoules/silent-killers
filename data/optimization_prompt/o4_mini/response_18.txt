@@ -1,0 +1,116 @@
+You’ve hit the classic “one of the 3 000 HDF5 files is garbled/truncated” problem.  In your “join” pass you do something like:
+
+```python
+for i, worker_file in enumerate(all_worker_files, 1):
+    with h5py.File(worker_file, 'r') as h5_in:
+        …   # merge
+```
+
+and it ultimately chokes on the one bad file:
+
+```
+OSError: Unable to synchronously open file (file signature not found)
+```
+
+What you want is:
+
+ 1.  Prevent ever “publishing” a half-written HDF5.
+ 2.  Immediately detect any failures in the workers so you bail out right away instead of waiting to the end.
+
+The simplest pattern is:
+
+Worker writes to a temp file; it then immediately re-opens it to verify; only then does it rename it into the “official” location.  In pseudo-code:
+
+```python
+import os, tempfile, shutil
+import h5py
+
+def do_one_job(task):
+    final_path = f"worker_{task.seed:04d}.h5"
+    tmp_fh, tmp_path = tempfile.mkstemp(prefix=".__writing__", suffix=".h5")
+    os.close(tmp_fh)        # mkstemp gives you a fd, we want a path
+
+    try:
+        # 1) write everything into tmp_path
+        with h5py.File(tmp_path, "w") as f:
+            f.attrs['seed'] = task.seed
+            # … your datasets …
+
+        # 2) verify it is sane
+        try:
+            with h5py.File(tmp_path, "r") as f:
+                # e.g. check your core datasets exist
+                _ = f["/some_expected_dataset"][()]
+        except Exception as e:
+            raise RuntimeError(f"Validation failed on {tmp_path!r}: {e}")
+
+        # 3) atomically move into place
+        shutil.move(tmp_path, final_path)
+
+    finally:
+        # if anything went wrong, clean up the temp
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+```
+
+That guarantees you never end up with a truncated `worker_*.h5` in your directory—only files you have fully written and checked.
+
+---
+
+Next, if you are using multiprocessing (Pool or ProcessPoolExecutor) you want *any* worker exception to bubble back into the main process *immediately* and terminate the run.  For example with `concurrent.futures`:
+
+```python
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import sys
+
+def main(tasks):
+    with ProcessPoolExecutor(max_workers=8) as exe:
+        futures = {exe.submit(do_one_job, t): t for t in tasks}
+        for fut in as_completed(futures):
+            task = futures[fut]
+            try:
+                fut.result()
+            except Exception as e:
+                print(f"Job for seed {task.seed} failed: {e}", file=sys.stderr)
+                exe.shutdown(cancel_futures=True)
+                sys.exit(1)
+    # if you get here, all worker files are sanity-checked on the fly
+    join_all_workers()   # you can now safely open them all
+```
+
+Or with the older `multiprocessing.Pool` and `imap_unordered`:
+
+```python
+from multiprocessing import Pool
+
+def main(tasks):
+    with Pool(8) as pool:
+        for task, retval in pool.imap_unordered(do_one_job, tasks):
+            # do_one_job should raise on failure,
+            # so you'll never get here with a bad file
+            pass
+```
+
+Finally, even in your *join* routine you should wrap the `h5py.File(…, 'r')` in a `try/except` so that if *for any reason* one of the “official” files is corrupt you catch it, log it, and exit non-zero instead of letting an ugly traceback fly at the very end:
+
+```python
+import sys
+
+def join_all_workers():
+    for p in sorted(glob("worker_*.h5")):
+        try:
+            with h5py.File(p, "r") as f:
+                # merge into the master HDF5
+        except Exception as e:
+            print(f"ERROR: Cannot open {p!r}: {e}", file=sys.stderr)
+            sys.exit(1)
+    print("All workers merged successfully.")
+```
+
+Recap:
+
+1.  **Atomic write + verify**: write to a temp file, re-open to check, then rename.  
+2.  **Propagate worker exceptions**: use futures or map/imap so that if a worker hits an error you abort the entire run.  
+3.  **Safe join**: guard your final merge loop with a try/except and exit cleanly if any file is bad.
+
+With that in place you will never silently produce a truncated HDF5 in your working directory, and any HDF5 error will kill the job immediately, cleanly, and with an exit code you can hook into.

@@ -1,0 +1,128 @@
+### Diagnosis
+
+The error `OSError: Unable to synchronously open file (file signature not found)` indicates that the script attempted to read an HDF5 file (`worker_file`) that is **corrupted, empty, or truncated**.
+
+Based on the logs:
+1.  **Optimization Count:** The loop finished with `3000/3000`.
+2.  **Success Count:** However, the log states `Completed 2999/3000 optimizations successfully`.
+3.  **The Failure:** One specific worker file (likely the last one, or the one for the 3000th configuration) was written but **did not finalize correctly**. This usually happens if a worker process crashed, ran out of memory (OOM), or was killed while writing the file header/footer.
+4.  **The Join:** The script successfully finished the *optimization* loop but crashed during the *aggregation* phase (reading the files to join them) when it encountered the invalid file.
+
+**Conclusion:** The data for the failed optimization is **lost**. You cannot "recover" the data from the corrupted file; you must re-generate it.
+
+---
+
+### Solution: Reliable Detection & Clean Exit
+
+To fix this, you need to modify the code to:
+1.  **Validate** the file before opening it.
+2.  **Catch** the `OSError` to prevent the script from dying abruptly.
+3.  **Retry Mechanism:** If the file is invalid, delete it and re-run that specific seed/task.
+
+Here is how to modify the code (assuming this is around **Line 448** where the crash occurs):
+
+#### 1. Pre-check File Integrity
+Before attempting to open the file in `h5py`, check its size. HDF5 files must be > 0 bytes and ideally have a valid header.
+
+```python
+import os
+import h5py
+import sys
+
+def load_worker_file_safe(worker_file):
+    # 1. Check if file exists and is not empty
+    if not os.path.exists(worker_file):
+        raise FileNotFoundError(f"Worker file not found: {worker_file}")
+    
+    file_size = os.path.getsize(worker_file)
+    if file_size == 0:
+        raise ValueError(f"Worker file is empty: {worker_file}")
+
+    # 2. Attempt to open and validate the header
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Optional: Check if the root dataset exists to ensure it's not garbage
+            h5_in.visititems(lambda item: None) 
+            return h5_in
+    except OSError as e:
+        raise ValueError(f"File signature invalid (corrupted): {worker_file}. Error: {e}")
+```
+
+#### 2. Modify the Main Loop (The Join/Read Phase)
+You need to handle the error gracefully so the script doesn't crash. If you are using multiprocessing, ensure the main process handles the error without stopping the whole job.
+
+```python
+# Inside your main() function where you load files
+
+missing_data = []
+
+for i, worker_file in enumerate(worker_files):
+    try:
+        # Use the safe loader above
+        with load_worker_file_safe(worker_file) as h5_in:
+            # Process the data here (the "joining operation")
+            process_data(h5_in, worker_file)
+            
+    except (FileNotFoundError, ValueError) as e:
+        # 1. Log the specific failure
+        print(f"CRITICAL: Failed to load {worker_file} - {e}")
+        
+        # 2. Decide on recovery strategy
+        # Option A: Stop and exit (Halting)
+        # sys.exit(1) 
+        
+        # Option B: Mark as failed and continue (Recommended for large batches)
+        missing_data.append(worker_file)
+        print(f"Skipping {worker_file}. Total failed: {len(missing_data)}")
+        
+        # 3. Attempt to recover (If you have the configuration for this file)
+        # You would need to track which seed/file failed to re-run it later
+        # For now, just ensure the script exits cleanly
+        pass
+
+# After the loop, handle the aggregated results
+if missing_data:
+    print(f"WARNING: {len(missing_data)} files were missing or corrupted.")
+    print("You must re-run the script for these specific seeds.")
+    sys.exit(1) # Clean exit with error code
+```
+
+#### 3. Preventing the Corruption (Worker Side)
+If you are using `mp_main` (multiprocessing), the worker might crash *during* the write. You should ensure the worker flushes the HDF5 file before finishing.
+
+When writing the worker file (in the worker script):
+```python
+import h5py
+
+# ... inside worker ...
+with h5py.File(worker_file, 'w') as h5_out:
+    # ... write data ...
+    # Ensure data is flushed to disk immediately
+    h5_out.flush() 
+    # Do not close the file inside 'with' if you need to ensure it's handled by OS
+    # Actually, 'with' is better. The issue is usually the process killing before close.
+    # Ensure no exceptions happen between write and close.
+```
+
+---
+
+### How to Recover the Missing Data
+
+Since the file is corrupted, the data is gone. To recover the missing seed (likely one of the 50 seeds, or a configuration within that seed):
+
+1.  **Identify the Failed Seed:** Look at the `worker_file` naming convention. Is it `seed_001.h5`, `seed_002.h5`?
+    *   If the script failed on the very last iteration (3000/3000), it is likely the last seed or the last configuration of the last seed.
+2.  **Don't Re-run Everything:** If you ran 3000 iterations across 50 seeds (60 iterations per seed), running all 3000 again is inefficient.
+3.  **Targeted Re-run:** Modify your script to accept a `--start-seed` or `--start-config` argument.
+    *   If the log shows `Completed 2999/3000`, the 3000th task failed.
+    *   Calculate which seed this was: `Seed = (3000 - 1) // 60` (assuming 60 configs per seed).
+    *   Run the script again, skipping the already successful ones.
+
+### Summary of Changes Required
+
+1.  **Add `try...except` blocks** around `h5py.File()` calls to catch `OSError`.
+2.  **Add `os.path.getsize()` check** to catch empty files immediately.
+3.  **Do not use `sys.exit()` immediately** on the first error if you want to recover data. Instead, collect the bad file paths and exit with a summary so you know exactly which seeds to re-run.
+4.  **Verify File Permissions:** Ensure the user running the script has write access to the directory where `worker_file` is saved.
+
+By implementing these checks, the script will stop cleanly upon detecting a corruption, report exactly which file failed, and allow you to re-run only the failed seed rather than the entire batch.

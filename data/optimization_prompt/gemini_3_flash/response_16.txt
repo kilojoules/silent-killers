@@ -1,0 +1,97 @@
+### Diagnosis of the Issue
+
+The error `OSError: Unable to synchronously open file (file signature not found)` is a classic HDF5 error. It means the file exists on the disk, but **it does not contain the required HDF5 header.**
+
+**Why did this happen?**
+1. **Truncated/Empty Files:** One of your worker processes likely crashed or was killed (e.g., by an OOM killer or a cluster timeout) *after* creating the file but *before* writing any data or closing it properly.
+2. **Race Condition:** The main process tried to open a worker file before the worker process had finished flushing the data and closing the file handle.
+3. **The "2999/3000" Clue:** Your log shows `Completed 2999/3000`. This confirms exactly one worker failed to produce a valid result. Because the script didn't have a safety check, it tried to read that invalid 3000th file and crashed during the "joining" phase, losing the 9+ hours of work.
+
+---
+
+### How to Modify the Script for Reliability
+
+To prevent this from happening again, you should implement three layers of protection: **Validation** (check if the file is valid before opening), **Exception Handling** (don't crash the whole script if one file is bad), and **Atomic Writing** (optional but recommended).
+
+#### 1. Add a Validity Check
+Before calling `h5py.File()`, use `h5py.is_hdf5()` to verify the file integrity.
+
+#### 2. Wrap the Joining Logic in a Try-Except
+Instead of letting one bad file kill the 9-hour process, log the error and skip that specific seed.
+
+#### 3. Modified Code Snippet
+Update your `main()` function (around line 448) with this robust logic:
+
+```python
+import os
+import h5py
+import logging
+
+# ... inside your main() function ...
+
+successful_joins = 0
+failed_files = []
+
+for worker_file in worker_files:
+    # 1. Check if file exists and is not empty
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.error(f"Worker file missing or empty: {worker_file}")
+        failed_files.append(worker_file)
+        continue
+
+    # 2. Check if it's a valid HDF5 file
+    if not h5py.is_hdf5(worker_file):
+        logging.error(f"Invalid HDF5 signature in file: {worker_file}")
+        failed_files.append(worker_file)
+        continue
+
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # --- YOUR EXISTING JOINING LOGIC HERE ---
+            # e.g., h5_in.copy(obj, h5_out)
+            # ----------------------------------------
+            successful_joins += 1
+    except Exception as e:
+        logging.error(f"Failed to read {worker_file}: {str(e)}")
+        failed_files.append(worker_file)
+
+logging.info(f"Successfully joined {successful_joins}/{len(worker_files)} files.")
+
+if failed_files:
+    logging.warning(f"The following files were skipped due to corruption: {failed_files}")
+    # Optional: stop execution here if you require 100% completion
+    # raise RuntimeError("Joining incomplete due to corrupted worker files.")
+```
+
+---
+
+### How to Recover Your Data Right Now
+
+Since you spent 9 hours on this, you don't want to restart from scratch. You can likely recover 2,999 of those seeds.
+
+1.  **Identify the culprit:** Run this in your terminal to find the 0-byte or corrupted file:
+    ```bash
+    # Find empty files
+    find . -name "worker_*.h5" -size 0
+    
+    # Or use python to find the one that isn't a valid HDF5
+    python -c "import h5py; import glob; [print(f) for f in glob.glob('worker_*.h5') if not h5py.is_hdf5(f)]"
+    ```
+2.  **Delete the corrupted file.**
+3.  **Modify your script** using the `try...except` and `is_hdf5` logic provided above.
+4.  **Rerun the script.** The script should now skip the missing file, successfully merge the 2,999 good files, and finish the job.
+5.  **Re-run only the missing seed:** Once the main file is saved, you can manually run the script for just that one missing seed to fill the gap.
+
+### Pro-Tip: Worker-Side Safety
+In the part of the script where the **workers** save their files, ensure they use a `try...finally` block to ensure the file is closed:
+
+```python
+# Inside worker function
+try:
+    with h5py.File(temp_filename, 'w') as f:
+        # compute and save
+        f.flush() # Force write to disk
+finally:
+    # This ensures the file handle is released even if the worker crashes
+    pass 
+```

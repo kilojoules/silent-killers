@@ -1,0 +1,229 @@
+# Diagnosis
+
+The issue is clear: **one or more worker HDF5 files are corrupted** (incomplete/truncated writes). The error occurs when the main process tries to read a worker file after multiprocessing completes—by then it's too late to recover gracefully.
+
+The repeated output "130 possible points..." suggests workers are still writing when the main process attempts to read, or a worker crashed mid-write.
+
+## Root Causes:
+1. **No validation** of worker files before reading
+2. **Race condition**: Main process reads while workers still write
+3. **No worker process monitoring** for crashes
+4. **No cleanup on worker failure**
+
+---
+
+# Solution: Add Robust Error Detection & Recovery
+
+```python
+import h5py
+import os
+import logging
+from pathlib import Path
+import time
+
+logger = logging.getLogger('mp_main')
+
+def validate_hdf5_file(filepath, timeout=30):
+    """
+    Validate that an HDF5 file is complete and readable.
+    Returns (is_valid, error_message)
+    """
+    if not os.path.exists(filepath):
+        return False, f"File does not exist: {filepath}"
+    
+    if os.path.getsize(filepath) == 0:
+        return False, f"File is empty: {filepath}"
+    
+    try:
+        with h5py.File(filepath, 'r') as f:
+            # Try to access root to verify file integrity
+            _ = f.keys()
+            # Optionally verify expected structure
+            if len(f.keys()) == 0:
+                return False, "HDF5 file has no datasets"
+        return True, "OK"
+    except (OSError, IOError) as e:
+        return False, f"HDF5 read error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+def wait_for_worker_file(filepath, max_wait=300, check_interval=2):
+    """
+    Wait for a worker file to be written and validated.
+    Returns True if file becomes valid, False if timeout.
+    """
+    start_time = time.time()
+    last_size = 0
+    stable_count = 0
+    
+    while time.time() - start_time < max_wait:
+        if os.path.exists(filepath):
+            current_size = os.path.getsize(filepath)
+            
+            # Check if file size is stable (not being written)
+            if current_size == last_size and current_size > 0:
+                stable_count += 1
+                if stable_count >= 2:  # File stable for 2 checks
+                    is_valid, msg = validate_hdf5_file(filepath)
+                    if is_valid:
+                        return True
+                    else:
+                        logger.error(f"File validation failed: {filepath} - {msg}")
+                        return False
+            else:
+                stable_count = 0
+                last_size = current_size
+        
+        time.sleep(check_interval)
+    
+    logger.error(f"Timeout waiting for worker file: {filepath}")
+    return False
+
+def safe_read_worker_file(worker_file, worker_id):
+    """
+    Safely read a worker file with validation.
+    """
+    logger.info(f"Reading worker file {worker_id}: {worker_file}")
+    
+    # Step 1: Validate file exists and is readable
+    is_valid, msg = validate_hdf5_file(worker_file)
+    if not is_valid:
+        logger.error(f"Worker {worker_id} file invalid: {msg}")
+        return None
+    
+    # Step 2: Try to read with error handling
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # Read data into memory immediately
+            data = {}
+            for key in h5_in.keys():
+                try:
+                    data[key] = h5_in[key][:]
+                except Exception as e:
+                    logger.error(f"Failed to read dataset '{key}' from worker {worker_id}: {e}")
+                    return None
+            return data
+    except Exception as e:
+        logger.error(f"Failed to read worker file {worker_id}: {e}")
+        return None
+
+def main():
+    # ... your existing setup code ...
+    
+    # After multiprocessing pool completes:
+    logger.info("Waiting for all worker processes to complete and flush files...")
+    time.sleep(2)  # Give workers time to close files
+    
+    # Validate all worker files before reading
+    logger.info("Validating worker files...")
+    invalid_workers = []
+    
+    for worker_id in range(num_workers):
+        worker_file = f"worker_{worker_id}.h5"
+        
+        # Wait for file to be ready
+        if not wait_for_worker_file(worker_file, max_wait=60):
+            invalid_workers.append(worker_id)
+            logger.error(f"Worker {worker_id} file never became valid")
+            continue
+    
+    if invalid_workers:
+        logger.critical(f"FAILED: {len(invalid_workers)} worker files are invalid: {invalid_workers}")
+        logger.critical("Stopping process to prevent data corruption")
+        return False
+    
+    # Now safely read all files
+    logger.info("Reading validated worker files...")
+    all_data = {}
+    failed_reads = []
+    
+    for worker_id in range(num_workers):
+        worker_file = f"worker_{worker_id}.h5"
+        data = safe_read_worker_file(worker_file, worker_id)
+        
+        if data is None:
+            failed_reads.append(worker_id)
+            continue
+        
+        all_data[worker_id] = data
+    
+    if failed_reads:
+        logger.critical(f"FAILED: Could not read data from workers: {failed_reads}")
+        logger.critical("Stopping process to prevent incomplete results")
+        return False
+    
+    logger.info("All worker files validated and read successfully")
+    # Continue with merging...
+    return True
+
+if __name__ == "__main__":
+    success = main()
+    if not success:
+        exit(1)
+```
+
+---
+
+# Additional Improvements
+
+## 1. **Monitor Worker Processes**
+```python
+def monitor_workers(pool, timeout=3600):
+    """Check that worker processes haven't crashed"""
+    try:
+        pool.close()
+        pool.join(timeout=timeout)
+        if any(p.exitcode != 0 for p in pool._pool if p):
+            logger.error("One or more worker processes exited with errors")
+            return False
+    except Exception as e:
+        logger.error(f"Error monitoring workers: {e}")
+        return False
+    return True
+```
+
+## 2. **Use Context Manager for Pool**
+```python
+try:
+    with multiprocessing.Pool(num_workers) as pool:
+        results = pool.starmap(worker_function, tasks)
+        if not monitor_workers(pool):
+            raise RuntimeError("Worker process failure detected")
+except Exception as e:
+    logger.critical(f"Multiprocessing failed: {e}")
+    exit(1)
+```
+
+## 3. **Add Checksum Validation**
+```python
+def write_worker_file_safe(data, filepath):
+    """Write with checksum for integrity verification"""
+    import hashlib
+    
+    # Write to temp file first
+    temp_path = filepath + '.tmp'
+    with h5py.File(temp_path, 'w') as f:
+        for key, value in data.items():
+            f.create_dataset(key, data=value)
+    
+    # Verify before moving
+    is_valid, _ = validate_hdf5_file(temp_path)
+    if is_valid:
+        os.rename(temp_path, filepath)
+    else:
+        os.remove(temp_path)
+        raise IOError(f"Failed to write valid HDF5 file: {filepath}")
+```
+
+---
+
+# Summary
+
+**The script should:**
+1. ✅ Wait for all worker files to stabilize
+2. ✅ Validate each file before reading
+3. ✅ Provide clear error messages about which files failed
+4. ✅ **Stop cleanly** instead of crashing mid-merge
+5. ✅ Log which seed/farm/type was lost for manual recovery
+
+This prevents silent data corruption and gives you actionable error messages.

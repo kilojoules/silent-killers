@@ -1,0 +1,116 @@
+### Diagnosis
+
+Based on the traceback and logs, here is the breakdown of the failure:
+
+1.  **Root Cause**: `h5py` raised an `OSError: Unable to synchronously open file (file signature not found)`.
+    *   **Meaning**: The file at `worker_file` exists on the disk, but it is **not a valid HDF5 file**.
+    *   **Common reasons**:
+        *   The file is empty (0 bytes).
+        *   The file was truncated (deleted while writing) before the script finished saving it.
+        *   The file belongs to a different format (e.g., a text log, a partial `.npy` dump, or a corrupted binary).
+        *   File system permissions prevent reading the raw bytes correctly.
+2.  **Why it happened now**: The logs show `Optimizing layouts: 100% | 2999/3000`. The script successfully completed 2,999 seeds. The crash occurred immediately when attempting to open the 3,000th worker file (which corresponds to seed 50, based on your comment "I was hoping to run for 50 seeds").
+3.  **The "Joining Operation" Hypothesis**: You mentioned the joining operation killed it. While the traceback points to the `h5py.File` open call, the corruption likely happened *during* the previous worker's execution (saving the file) or during a post-processing join step that accidentally overwrote the `.h5` file with garbage data or a temporary lock file. The error manifests at the open step because the file content is invalid.
+
+### Solution Strategy
+
+To fix this reliably without suppressing errors, we need to:
+1.  **Pre-validate** the file before attempting to open it in `h5py`.
+2.  **Check file size**: Ensure the file is not empty.
+3.  **Verify the magic number**: Check the first few bytes against the HDF5 signature (`\x89HDF\r\n\x1a\n`).
+4.  **Explicit Error Handling**: Catch the specific `OSError` for invalid file signatures and report exactly which file is bad, then exit with a non-zero status code to stop the process cleanly.
+
+Here is the modified code snippet to replace the file opening logic (around line 448 in your script):
+
+```python
+import h5py
+import os
+
+def validate_and_open_h5(filepath):
+    """
+    Validates if a file is a valid HDF5 file before opening.
+    Raises ValueError with details if the file is invalid.
+    """
+    if not os.path.isfile(filepath):
+        raise FileNotFoundError(f"Expected file not found: {filepath}")
+    
+    if os.path.getsize(filepath) == 0:
+        raise ValueError(f"File {filepath} is empty (0 bytes). Likely truncated or failed to write.")
+    
+    # Check file signature (HDF5 magic number: 0x89 'H' 'D' 'F' '\r' '\n' 0x1a '\n')
+    with open(filepath, 'rb') as f:
+        magic_number = f.read(8)
+        expected_magic = b'\x89HDF\r\n\x1a\n'
+        
+        if magic_number != expected_magic:
+            raise ValueError(
+                f"File {filepath} is not a valid HDF5 file. "
+                f"Expected signature {expected_magic!r}, found {magic_number!r}. "
+                f"File may be corrupted, truncated, or overwritten."
+            )
+
+    # If validation passes, open the file normally
+    try:
+        with h5py.File(filepath, 'r') as h5_in:
+            yield h5_in
+    except Exception as e:
+        # Re-raise with context about the validation that just passed
+        raise RuntimeError(f"Failed to open valid HDF5 file {filepath} after signature check: {e}") from e
+
+# --- Usage in your main loop (replacing the existing h5py.File call) ---
+
+# Assuming 'worker_file' is defined in your context:
+worker_file = ... # Your variable holding the path to the worker file
+
+try:
+    # Wrap the file opening in our validation function
+    with validate_and_open_h5(worker_file) as h5_in:
+        # ... rest of your processing logic that uses h5_in ...
+        # Example: data = h5_in['dataset'][:]
+        pass
+
+except (ValueError, FileNotFoundError, RuntimeError) as e:
+    # CRITICAL: Do not suppress this. Log the specific file and stop.
+    print(f"\n{'='*60}")
+    print(f"FATAL ERROR: Worker file validation failed.")
+    print(f"File: {worker_file}")
+    print(f"Reason: {e}")
+    print(f"{'='*60}")
+    
+    # Optional: List recent files in the directory to help debug
+    import glob
+    dir_path = os.path.dirname(worker_file)
+    print(f"Recent files in {dir_path}:")
+    for f in sorted(os.listdir(dir_path))[-10:]:
+        if f.endswith('.h5'):
+            print(f"  - {f}")
+    
+    # Exit immediately to prevent cascading failures
+    import sys
+    sys.exit(1)
+except Exception as e:
+    # Catch-all for any other unexpected errors during processing
+    print(f"\nUnexpected error processing {worker_file}: {e}")
+    import traceback
+    traceback.print_exc()
+    sys.exit(1)
+```
+
+### Key Changes Explained
+
+1.  **Signature Check (`validate_and_open_h5`)**:
+    *   Instead of letting `h5py` try to parse a potentially corrupt file and throw a confusing low-level `OSError`, we read the first 8 bytes manually.
+    *   If the bytes don't match the HDF5 standard, we raise a clear `ValueError` stating exactly what went wrong (e.g., "file is empty" or "signature mismatch").
+2.  **No Silent Suppression**:
+    *   The `try...except` block at the bottom catches the specific validation errors and **re-raises them** as a structured `RuntimeError` with context.
+    *   It explicitly prints the filename and the reason, making it obvious which worker file (seed 50) is broken.
+    *   It calls `sys.exit(1)` to ensure the process stops immediately and does not attempt to process subsequent files or produce partial output.
+3.  **Diagnostic Output**:
+    *   Added a helper to list recent `.h5` files in the directory. This is crucial if the file was overwritten by a temporary process (e.g., a lock file or a partial save from a different process), allowing you to investigate what actually replaced the expected data.
+
+### Immediate Recovery Advice
+
+Since the error says "file signature not found" for seed 50:
+1.  **Check the file size**: Run `ls -lh <path_to_worker_file_50>` in your terminal. If it is 0 bytes, a previous write failed.
+2.  **Check for duplicates**: If there are multiple files in that directory ending in `.h5`, check if one is a recent, empty, or corrupted file that overwrote the good one.
+3.  **Regenerate Seed 50**: If the file is truly corrupted and cannot be recovered, you will likely need to re-run the optimization specifically for seed 50 (or the farm) using the `--start-seed` flag (assuming your script supports it) to generate a fresh, valid HDF5 file.

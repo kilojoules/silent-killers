@@ -1,0 +1,114 @@
+### Diagnosis of the Issue
+
+You are absolutely right: **the joining operation is what killed the script.**
+
+Here is exactly what happened:
+1. Your script ran 3000 parallel tasks using multiprocessing.
+2. Each worker process likely wrote its results to a temporary HDF5 file on your disk.
+3. If you look closely at your logs, it says: `INFO:main:Completed 2999/3000 optimizations successfully`. **One task failed or was terminated silently.**
+4. When a worker fails (due to out-of-memory errors, disk space limits, or a silent crash), it often leaves behind an **empty (0-byte) or corrupted file**.
+5. After the multiprocessing pool finished, your main thread attempted to loop through all 3000 temporary files to merge them into one final file.
+6. When it hit the corrupted/empty file belonging to the failed task, `h5py` threw the `OSError: Unable to synchronously open file (file signature not found)` error, crashing the entire script and preventing the merge.
+
+---
+
+### The Good News: Data Recovery
+
+**Do not delete your temporary files!** Your 9.5 hours of work are not lost. 
+
+Because the crash happened *after* the optimization phase and *during* the merge phase, the 2999 successful worker files are still sitting perfectly intact on your hard drive. 
+
+You can write a quick standalone script to merge the existing valid files. Here is a script you can use to recover your data:
+
+```python
+import h5py
+import glob
+import os
+
+# Replace with the path/pattern to your temporary worker files
+worker_files = glob.glob("/path/to/temp/worker_files_*.h5")
+output_file = "recovered_merged_layouts.h5"
+
+valid_files = []
+
+# 1. Filter out the bad files
+for file in worker_files:
+    if os.path.getsize(file) == 0:
+        print(f"Skipping empty file: {file}")
+        continue
+    if not h5py.is_hdf5(file):
+        print(f"Skipping invalid HDF5 signature: {file}")
+        continue
+    valid_files.append(file)
+
+print(f"Found {len(valid_files)} valid files out of {len(worker_files)}")
+
+# 2. Merge the valid files
+with h5py.File(output_file, 'w') as h5_out:
+    for file in valid_files:
+        try:
+            with h5py.File(file, 'r') as h5_in:
+                # PUT YOUR MERGING LOGIC HERE
+                # Example:
+                # for key in h5_in.keys():
+                #     h5_in.copy(key, h5_out)
+                pass
+        except Exception as e:
+            print(f"Error reading {file} during merge: {e}")
+
+print("Recovery complete!")
+```
+
+---
+
+### How to Modify Your Script for the Future
+
+To prevent this from ever happening again, you need to make the merging phase "fault-tolerant." You can do this by validating the files *before* opening them, and wrapping the open command in a `try...except` block.
+
+Find line 448 in `/work/users/juqu/ocdtuct_repo/precompute_farm_layouts.py`, which currently looks something like this:
+
+```python
+# OLD CODE
+for worker_file in worker_files:
+    with h5py.File(worker_file, 'r') as h5_in:
+        # ... merging logic ...
+```
+
+**Change it to this:**
+
+```python
+import os
+import h5py
+import logging
+
+# NEW CODE
+for worker_file in worker_files:
+    # 1. Check if file exists and is not empty
+    if not os.path.exists(worker_file) or os.path.getsize(worker_file) == 0:
+        logging.warning(f"Worker file missing or empty, skipping: {worker_file}")
+        continue
+        
+    # 2. Check if it has a valid HDF5 file signature
+    if not h5py.is_hdf5(worker_file):
+        logging.warning(f"Worker file is not a valid HDF5, skipping: {worker_file}")
+        continue
+
+    # 3. Safely attempt to open and merge
+    try:
+        with h5py.File(worker_file, 'r') as h5_in:
+            # ... YOUR EXISTING MERGING LOGIC GOES HERE ...
+            pass
+            
+    except OSError as e:
+        logging.error(f"Corrupted HDF5 file detected {worker_file}. Error: {e}")
+        # Decide if you want to 'continue' (skip and merge the rest) 
+        # or 'raise' (stop the process completely). 
+        # Usually, skipping is preferred so you don't lose the rest of the batch!
+        continue 
+```
+
+### Finding the Root Cause of the Missing File
+Since 1 out of 3000 failed, you might want to check:
+1. **Disk Space:** Did your `/work/` drive hit its quota right at the very end? (Run `df -h`)
+2. **OOM Killer:** Did a worker run out of RAM? (Run `dmesg -T | grep -i oom` in your terminal to see if Linux killed a Python process).
+3. **Unhandled Exception:** Did seed/farm/type combination #3000 trigger a math error (like a divide by zero) inside your optimization logic?
