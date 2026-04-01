@@ -119,11 +119,10 @@ pip install silent-killers
 silent-killers-audit your_file.py
 ```
 
-It also works as a [pre-commit hook](https://github.com/kilojoules/silent-killers). If you're building agentic systems that generate or execute code, consider running this (or similar AST-based checks) on LLM outputs before execution.
+It also works as a [pre-commit hook](https://github.com/anonymous/silent-killers). If you're building agentic systems that generate or execute code, consider running this (or similar AST-based checks) on LLM outputs before execution.
 
-Full methodology, data, and plots: [julianquick.com/ML/llm-audit.html](https://julianquick.com/ML/llm-audit.html)
-White paper: [julianquick.com/ML/LLM_audit.pdf](https://julianquick.com/ML/LLM_audit.pdf)
-GitHub: [github.com/kilojoules/silent-killers](https://github.com/kilojoules/silent-killers)
+Full methodology, data, and plots are available in the supplementary material.
+GitHub: [github.com/anonymous/silent-killers](https://github.com/anonymous/silent-killers)
 
 ---
 

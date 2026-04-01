@@ -1,6 +1,6 @@
 # Silent Killers
-### An Exploratory Audit of Exception-Handling in LLM-Generated Python
-![CI](https://github.com/kilojoules/silent-killers/actions/workflows/ci.yml/badge.svg)
+### Error Suppression in LLM-Generated Code for Scientific Computing
+![CI](https://github.com/anonymous/silent-killers/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 [![PyPI](https://img.shields.io/pypi/v/silent-killers.svg)](https://pypi.org/project/silent-killers/)
 
@@ -38,10 +38,8 @@ This pattern parallels broader alignment concerns:
   error can corrupt entire decision chains with no signal that
   anything went wrong.
 
-The full write-up is at
-[julianquick.com/ML/llm-audit.html](https://julianquick.com/ML/llm-audit.html),
-and a companion white paper is available
-[here](https://julianquick.com/ML/LLM_audit.pdf).
+The full write-up and a companion white paper are available in the
+supplementary material.
 
 ---
 
@@ -248,7 +246,7 @@ varies across model families.
 ### Reproducing the open-weight benchmark
 
 The open-weight experiments can be reproduced using the scripts on the
-[`llama-benchmark`](https://github.com/kilojoules/silent-killers/tree/llama-benchmark)
+[`llama-benchmark`](https://github.com/anonymous/silent-killers/tree/llama-benchmark)
 branch:
 
 ```bash
@@ -359,13 +357,13 @@ $
 
 ```yaml
 # Default mode (bare except + broad Exception without re-raise)
-- repo: https://github.com/kilojoules/silent-killers
+- repo: https://github.com/anonymous/silent-killers
   rev: v0.1.7
   hooks:
     - id: silent-killers-audit
 
 # Strict mode (any handler without re-raise)
-- repo: https://github.com/kilojoules/silent-killers
+- repo: https://github.com/anonymous/silent-killers
   rev: v0.1.7
   hooks:
     - id: silent-killers-audit-strict
@@ -420,7 +418,7 @@ pip install silent-killers
 or from source:
 
 ```bash
-git clone https://github.com/kilojoules/silent-killers.git
+git clone https://github.com/anonymous/silent-killers.git
 cd silent-killers
 pip install -e .
 ```
@@ -499,11 +497,11 @@ MIT License.
 If you use the metrics or figures, please cite:
 
 ```bibtex
-@misc{Quick2025SilentKillers,
-  title  = {Silent Killers: An Exploratory Audit of Exception-Handling
-            in LLM-Generated Python},
-  author = {Julian Quick},
+@misc{Anonymous2025SilentKillers,
+  title  = {Silent Killers: Error Suppression in LLM-Generated Code
+            for Scientific Computing},
+  author = {Anonymous},
   year   = {2025},
-  url    = {https://github.com/kilojoules/silent-killers}
+  url    = {https://github.com/anonymous/silent-killers}
 }
 ```

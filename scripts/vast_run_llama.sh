@@ -22,7 +22,7 @@ pip install -q torch transformers accelerate bitsandbytes \
     pandas numpy matplotlib pyyaml python-dotenv
 
 cd /workspace
-git clone --branch llama-benchmark https://x-access-token:${GH_TOKEN}@github.com/kilojoules/silent-killers.git
+git clone --branch llama-benchmark https://x-access-token:${GH_TOKEN}@github.com/anonymous/silent-killers.git
 cd silent-killers
 pip install -e . -q
 
